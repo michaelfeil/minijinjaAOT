@@ -141,3 +141,59 @@ fn uncommon_or_invalid_operations_can_use_the_vm() {
         "B"
     );
 }
+
+#[test]
+fn configured_catalog_entries_use_host_formatters_on_both_paths() {
+    fn host_json(
+        v: Value,
+        kwargs: minijinja_aot::minijinja::value::Kwargs,
+    ) -> Result<Value, Error> {
+        let marker: Option<String> = kwargs.get("marker")?;
+        kwargs.assert_all_used()?;
+        Ok(Value::from_safe_string(format!(
+            "{}{}",
+            marker.unwrap_or_default(),
+            minijinja_aot::serde_json::to_string(&v).unwrap()
+        )))
+    }
+
+    let original = template!(
+        "{% if tools is iterable %}{{ tools|tojson(marker='data=') }}{% else %}none{% endif %}"
+    );
+    let configured = original
+        .with_tojson(host_json)
+        .with_iterable(|v| !v.is_none() && minijinja_aot::minijinja::tests::is_iterable(v));
+    let ctx = json!({"tools":[{"name":"& <'東京'>"}]});
+    let expected = r#"data=[{"name":"& <'東京'>"}]"#;
+    assert_eq!(configured.native_checked(&ctx).unwrap(), expected);
+    assert_eq!(configured.render_vm(&ctx).unwrap(), expected);
+    assert_eq!(configured.render_with_fuel(&ctx, 5000).unwrap(), expected);
+    assert_eq!(
+        configured.render_verified(&ctx).unwrap().backend,
+        Backend::Native
+    );
+    assert!(original.render(&ctx).is_err());
+    let null = json!({"tools":null});
+    assert_eq!(configured.native_checked(&null).unwrap(), "none");
+    assert_eq!(configured.render_vm(&null).unwrap(), "none");
+
+    let plain = template!("{{ tools|tojson }}");
+    let changed = plain.with_tojson(host_json);
+    assert_ne!(plain.render(&ctx).unwrap(), changed.render(&ctx).unwrap());
+    assert_eq!(
+        changed.native_checked(&ctx).unwrap(),
+        &expected["data=".len()..]
+    );
+    assert!(!changed.matches("{{ tools|tojson }}", Options::default()));
+    assert!(
+        !plain
+            .with_iterable(|_| false)
+            .matches("{{ tools|tojson }}", Options::default())
+    );
+    assert!(
+        template!("{{ tools|tojson(1) }}")
+            .with_tojson(host_json)
+            .try_native(&ctx)
+            .is_none()
+    );
+}

@@ -6,6 +6,8 @@ use std::collections::HashMap;
 pub struct Trace<'a> {
     pub(crate) line: std::cell::Cell<u16>,
     pub(crate) helpers: &'a [(&'static str, crate::Helper)],
+    pub(crate) tojson: Option<crate::JsonFilter>,
+    pub(crate) iterable: Option<crate::IterableTest>,
 }
 impl Trace<'_> {
     #[inline]
@@ -22,6 +24,38 @@ impl Trace<'_> {
             return None;
         }
         Some(V::Undefined)
+    }
+
+    pub fn iterable(&self, obj: &V<'_>) -> Option<bool> {
+        match self.iterable {
+            Some(test) => Some(test(&obj.export(&mut 100_000, 64)?)),
+            None => obj.test("iterable"),
+        }
+    }
+
+    pub fn tojson<'a>(&self, obj: &V<'a>, pos: &[V<'a>], kw: &[(&str, V<'a>)]) -> Option<V<'a>> {
+        let Some(filter) = self.tojson else {
+            return if kw.is_empty() {
+                obj.filter("tojson", pos)
+            } else {
+                obj.builtin_filter("tojson", pos, kw)
+            };
+        };
+        // The host callback accepts the value and keyword arguments only.
+        if !pos.is_empty() {
+            return None;
+        }
+        let mut budget = 100_000;
+        let value = obj.export(&mut budget, 64)?;
+        let mut args = Vec::with_capacity(kw.len());
+        for (name, arg) in kw {
+            if args.iter().any(|(key, _)| key == name) {
+                return None;
+            }
+            args.push((*name, arg.export(&mut budget, 64)?));
+        }
+        let text = filter(value, args.into_iter().collect()).ok()?;
+        Some(V::owned(text.as_str()?.to_owned()))
     }
 
     pub fn call<'a>(&self, name: &str, args: &[V<'a>]) -> Option<V<'a>> {

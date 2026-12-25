@@ -75,7 +75,7 @@ impl Registry {
     /// Only the default environment is eligible for source-based lookup.
     /// Helpers and dependencies require an explicit template handle.
     pub fn register(&mut self, template: &'static Template) -> Result<(), Error> {
-        if !template.helpers.is_empty() || !template.dependencies.is_empty() {
+        if !template.uncustomized() {
             return Err(invalid(
                 "a configured template cannot be selected by source alone",
             ));
@@ -91,7 +91,7 @@ impl Registry {
         self.entries
             .iter()
             .copied()
-            .find(|t| t.options == options && t.source == source)
+            .find(|t| t.matches(source, options))
     }
 
     /// Safe routing default for external inputs. Even registered sources must

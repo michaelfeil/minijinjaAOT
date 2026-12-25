@@ -101,7 +101,11 @@ impl<'t, 's> Compiler<'t, 's> {
             }
             Expr::Test(t) if t.args.is_empty() => {
                 let obj = self.expr(&t.expr, s);
-                format!("V::bool(({obj}).test({:?})?)", t.name)
+                if t.name == "iterable" {
+                    format!("V::bool(at.iterable(&({obj}))?)")
+                } else {
+                    format!("V::bool(({obj}).test({:?})?)", t.name)
+                }
             }
             Expr::Filter(f) => {
                 let Some(obj) = f.expr.as_ref() else {
@@ -118,7 +122,10 @@ impl<'t, 's> Compiler<'t, 's> {
                     }
                 }
                 let pos = pos.join(",");
-                if kw.is_empty() {
+                if f.name == "tojson" {
+                    let kw = kw.join(",");
+                    format!("at.tojson(&({receiver}),&[{pos}],&[{kw}])?")
+                } else if kw.is_empty() {
                     format!("({receiver}).filter({:?},&[{pos}])?", f.name)
                 } else {
                     let kw = kw.join(",");

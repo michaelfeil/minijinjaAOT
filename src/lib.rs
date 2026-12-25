@@ -19,7 +19,7 @@ pub use registry::{Limits, Loaded, Registry, Route};
 pub use minijinja;
 use minijinja::{Environment, Error, Value, value::Serde};
 pub use minijinja_aot_compiler::{
-    Artifact, Options, Reflection, Report, TextPlan, compile, reflect,
+    Artifact, Catalog, Options, Reflection, Report, TextPlan, compile, compile_catalog, reflect,
 };
 pub use minijinja_aot_macros::{template, template_file};
 pub use serde_json;
@@ -32,6 +32,10 @@ use std::sync::{
 /// A pure, deterministic positional function shared by native and VM code.
 /// Checked rendering can invoke helpers in both engines.
 pub type Helper = fn(&[Value]) -> Result<Value, Error>;
+/// A host's pure JSON formatter. Native and VM calls share the same function.
+pub type JsonFilter = fn(Value, minijinja::value::Kwargs) -> Result<Value, Error>;
+/// A host's pure implementation of the Jinja `iterable` test.
+pub type IterableTest = fn(&Value) -> bool;
 type Native = fn(&Json, &rt::Trace<'_>) -> Option<String>;
 
 /// Outcome of comparing generated code against MiniJinja. No input bytes
@@ -86,6 +90,8 @@ pub struct Template {
     native: Native,
     dependencies: Vec<(&'static str, &'static str)>,
     helpers: Vec<(&'static str, Helper)>,
+    tojson: Option<JsonFilter>,
+    iterable: Option<IterableTest>,
     vm: OnceLock<Environment<'static>>,
     quarantined: AtomicBool,
     reflection: OnceLock<Reflection>,
@@ -100,6 +106,8 @@ impl Template {
             options,
             native,
             helpers: Vec::new(),
+            tojson: None,
+            iterable: None,
             dependencies: Vec::new(),
             vm: OnceLock::new(),
             quarantined: AtomicBool::new(false),
@@ -120,6 +128,34 @@ impl Template {
         template
     }
 
+    /// Exact match for uncustomized renderers. There is no whitespace
+    /// normalization, model-name lookup or digest-only comparison.
+    pub fn matches(&self, source: &str, options: Options) -> bool {
+        self.options == options && self.uncustomized() && self.source == source
+    }
+
+    fn uncustomized(&self) -> bool {
+        self.helpers.is_empty()
+            && self.dependencies.is_empty()
+            && self.tojson.is_none()
+            && self.iterable.is_none()
+    }
+
+    /// Use the host formatter in this isolated renderer. The callback
+    /// should return a string and must be deterministic and side-effect free.
+    pub fn with_tojson(&self, filter: JsonFilter) -> Self {
+        let mut renderer = self.fork();
+        renderer.tojson = Some(filter);
+        renderer
+    }
+
+    /// Match a host that overrides MiniJinja's iterable test.
+    pub fn with_iterable(&self, test: IterableTest) -> Self {
+        let mut renderer = self.fork();
+        renderer.iterable = Some(test);
+        renderer
+    }
+
     /// Return a separate renderer with an additional pure global function.
     /// Builtins cannot be replaced. Use one immutable configuration per model.
     pub fn with_function(&self, name: &'static str, function: Helper) -> Result<Self, Error> {
@@ -136,9 +172,13 @@ impl Template {
         Ok(renderer)
     }
 
-    fn fork(&self) -> Self {
+    /// Make a fresh per-environment instance with independent audit state.
+    /// Useful when a catalog is shared by multiple host renderers.
+    pub fn fork(&self) -> Self {
         let mut renderer = Self::new(self.source, self.options, self.native);
         renderer.metadata = self.metadata;
+        renderer.tojson = self.tojson;
+        renderer.iterable = self.iterable;
         renderer.helpers.clone_from(&self.helpers);
         renderer.dependencies.clone_from(&self.dependencies);
         renderer
@@ -161,6 +201,12 @@ impl Template {
 
     fn environment(&self) -> Result<Environment<'static>, Error> {
         let mut env = self.options.environment(self.source)?;
+        if let Some(filter) = self.tojson {
+            env.add_filter("tojson", filter);
+        }
+        if let Some(test) = self.iterable {
+            env.add_test("iterable", test);
+        }
         for &(name, source) in &self.dependencies {
             self.options.add_source(&mut env, name, source)?;
         }
@@ -198,11 +244,16 @@ impl Template {
     /// host helper. For untrusted inputs use a bounded, VM-only renderer.
     pub fn render_audited(&self, ctx: &Json) -> Result<Audited, Error> {
         let output = self.render_vm(ctx)?;
+        let audit = self.audit_against(ctx, &output);
+        Ok(Audited { output, audit })
+    }
+
+    /// Compare with a *successful* result from the host application's own
+    /// reference renderer. Keep its original bytes and errors authoritative.
+    /// Never run a candidate on a reference error, including fuel exhaustion.
+    pub fn audit_against(&self, ctx: &Json, output: &str) -> Audit {
         if self.is_quarantined() {
-            return Ok(Audited {
-                output,
-                audit: Audit::Quarantined,
-            });
+            return Audit::Quarantined;
         }
         let result =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.native_checked(ctx)));
@@ -222,7 +273,7 @@ impl Template {
         if matches!(audit, Audit::Mismatch { .. } | Audit::Panicked) {
             self.quarantined.store(true, Ordering::Release);
         }
-        Ok(Audited { output, audit })
+        audit
     }
 
     /// Fail loudly on a discrepancy for tests and rollout gates.
@@ -250,6 +301,8 @@ impl Template {
         let trace = rt::Trace {
             line: std::cell::Cell::new(0),
             helpers: &self.helpers,
+            tojson: self.tojson,
+            iterable: self.iterable,
         };
         (self.native)(context, &trace).ok_or_else(|| trace.line.get())
     }

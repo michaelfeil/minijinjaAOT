@@ -1,10 +1,12 @@
 //! Compile MiniJinja templates into Rust source at build time.
 #![forbid(unsafe_code)]
+mod catalog;
 mod codegen;
 mod generation;
 mod plan;
 pub use plan::TextPlan;
 mod reflection;
+pub use catalog::{Catalog, compile_catalog};
 pub use codegen::{Artifact, Report, compile};
 use minijinja::{Environment, Error, syntax::SyntaxConfig};
 pub use reflection::{Reflection, reflect};

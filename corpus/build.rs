@@ -1,4 +1,4 @@
-use minijinja_aot_compiler::{Options, compile};
+use minijinja_aot_compiler::{Options, compile_catalog};
 use std::{
     env, fs,
     path::{Path, PathBuf},
@@ -18,7 +18,7 @@ fn visit(root: &Path, files: &mut Vec<PathBuf>) {
 
 fn main() {
     println!("cargo:rerun-if-env-changed=MJAOT_CORPUS");
-    let mut modules = String::new();
+    let mut sources = Vec::new();
     let mut entries = String::new();
     if let Some(dir) = env::var_os("MJAOT_CORPUS") {
         let root = PathBuf::from(dir).canonicalize().unwrap();
@@ -28,7 +28,7 @@ fn main() {
         let mut files = Vec::new();
         visit(&root, &mut files);
         files.sort();
-        for (i, p) in files.iter().enumerate() {
+        for p in &files {
             let name = p
                 .parent()
                 .unwrap()
@@ -37,22 +37,33 @@ fn main() {
                 .to_str()
                 .unwrap();
             let source = fs::read_to_string(p).unwrap();
-            let opts = Options {
-                text_only_generation: true,
-                trim_blocks: true,
-                lstrip_blocks: true,
-                ..Options::default()
-            };
-            let a = compile(&source, opts).unwrap_or_else(|e| panic!("{name}: {e:#}"));
-            modules += &format!("mod t{i} {{ {} }}\n", a.rust);
-            entries += &format!("({name:?},t{i}::template()),\n");
+            entries += &format!(
+                "({name:?},catalog::lookup({source:?},options).expect(\"catalog hit\")),\n"
+            );
+            sources.push(source);
         }
     }
+    let opts = Options {
+        text_only_generation: true,
+        trim_blocks: true,
+        lstrip_blocks: true,
+        ..Options::default()
+    };
+    let catalog =
+        compile_catalog(sources.iter().map(String::as_str), opts).expect("corpus templates");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    fs::write(out.join("catalog.rs"), catalog.rust).unwrap();
+    // Model names exist only in this test harness. The generated lookup
+    // table does not know them and never relies on model identity.
     fs::write(
         out.join("corpus.rs"),
         format!(
-            "{modules}\nfn templates()->Vec<(&'static str,&'static Template)>{{vec![{entries}]}}"
+            r#"mod catalog {{ include!(concat!(env!("OUT_DIR"), "/catalog.rs")); }}
+fn templates()->Vec<(&'static str,&'static Template)> {{
+    let options = minijinja_aot::Options {{ trim_blocks: true, lstrip_blocks: true, text_only_generation: true, ..Default::default() }};
+    let _ = options;
+    vec![{entries}]
+}}"#
         ),
     )
     .unwrap();

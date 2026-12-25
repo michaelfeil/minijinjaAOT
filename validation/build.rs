@@ -6,6 +6,14 @@ use std::path::PathBuf;
 fn main() {
     println!("cargo:rerun-if-changed=templates");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let sample = minijinja_aot::compile_catalog(
+        ["aa", "é", "bb", "aa", "{{ x }}", "{{ x }}\r\n"],
+        Options::default(),
+    )
+    .unwrap();
+    fs::write(out.join("catalog.rs"), sample.rust).unwrap();
+    let empty = minijinja_aot::compile_catalog([], Options::default()).unwrap();
+    fs::write(out.join("empty.rs"), empty.rust).unwrap();
     for name in [
         "chat",
         "ordered",

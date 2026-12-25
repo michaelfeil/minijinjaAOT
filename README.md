@@ -22,6 +22,49 @@ template=validation/templates/chat.j2
 "$cli" bench "$template" examples/chat.json --iterations 100
 ```
 
+## Compile a vendored catalog once
+
+For an application with a finite set of known templates, generate a catalog in `build.rs`. Add `minijinja-aot-compiler` as a build dependency and `minijinja-aot` as a runtime dependency. The [corpus build script](corpus/build.rs) recursively discovers `chat_template.jinja` files, including nested tokenizer variants. Applications supply their own files.
+
+```rust
+// build.rs, after collecting the template strings in sources
+let options = minijinja_aot_compiler::Options {
+    trim_blocks: true,
+    lstrip_blocks: true,
+    text_only_generation: true,
+    ..Default::default()
+};
+let catalog = minijinja_aot_compiler::compile_catalog(
+    sources.iter().map(String::as_str), options
+)?;
+let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+std::fs::write(out.join("catalog.rs"), catalog.rust)?;
+```
+
+```rust
+// At model load, using the original template string and the same options
+mod catalog {
+    include!(concat!(env!("OUT_DIR"), "/catalog.rs"));
+}
+let candidate = catalog::lookup(source, options).map(|template| template.fork());
+```
+
+The generated module deduplicates identical sources, selects a small bucket by byte length, then compares every source byte and syntax flag. Same-length edits, different line endings, new templates and changed options miss safely. There is no model identifier or user-maintained hash list. Retain the selected handle with the model. The deployed binary needs neither template files for the compiled entries nor a Rust toolchain. A malformed build input fails the build. Only include sources you can compile and distribute.
+
+For an existing host renderer, keep its configured VM as the authority. Preserve the host's preparation, validation, fuel and error handling. Use `with_tojson` and `with_iterable` to attach its pure callbacks. They affect both the generated code and the embedded VM. A match on source alone cannot establish that the host's helpers, rewrites or runtime values have identical semantics.
+
+```rust
+// A JSON context is already available here. Never run a candidate on a VM error.
+let output = host.render(&context)?;
+if let Some(candidate) = &candidate {
+    let audit = candidate.audit_against(&context, &output);
+    // Record audit counters without logging request or output contents.
+}
+Ok(output)
+```
+
+This comparison mode adds work. Keep it off a latency-sensitive path if the only available context would have to be converted back from MiniJinja values. A miss can simply call the host renderer, with no second environment or compiler. The [catalog tests](validation/src/tests.rs) exercise exact selection, isolation after a mismatch and an empty catalog.
+
 ## Runtime loading for model servers
 
 Start with `RuntimeCompiler::prepare` when you discover a chat template in model configuration. The application binary already contains the parser, renderer and VM. **No Cargo, rustc, subprocess, dynamic library or writable directory is needed for this path.** Load each template once, then share the immutable handle across requests.
@@ -74,7 +117,7 @@ cargo run --release --locked --example runtime_bench
 | --- | --- | --- |
 | Application build | `template!`, `template_file!`, `compile` | Generate Rust and embed reflection metadata. Deployed applications need no Cargo or template files. |
 | Model startup, source discovered at runtime | `RuntimeCompiler::prepare` | Analyze a restricted text plan and cache the bounded VM in memory. |
-| Model startup, prebuilt source | `Registry::load_trusted` | Check exact source bytes and all syntax flags against registered templates. A miss uses the bounded VM. |
+| Model startup, prebuilt source | Generated `catalog::lookup` or `Registry::load_trusted` | Check exact source bytes and all syntax flags against registered templates. Catalog misses return `None`. Registry misses use the bounded VM. |
 | Model startup, new trusted source | `prepare_trusted_native`, `mjaot prepare`, `mjaot serve` | Build and cache a Rust executable locally. Reuse one process across JSON Lines requests. |
 | External or changing source | `Registry::load`, `Registry::load_bundle` | Parse, reflect and retain a VM template. Enforce input, output and fuel limits even for a registered source. |
 

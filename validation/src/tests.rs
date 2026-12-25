@@ -535,3 +535,63 @@ fn macro_assignment_target_does_not_create_a_capture() {
     // A native macro must not silently resolve it through the globals array.
     assert!(compare(macro_target::template(), &json!({})).is_none());
 }
+
+mod catalog {
+    include!(concat!(env!("OUT_DIR"), "/catalog.rs"));
+}
+mod empty_catalog {
+    include!(concat!(env!("OUT_DIR"), "/empty.rs"));
+}
+
+#[test]
+fn build_time_catalog_requires_exact_identity_and_ignores_duplicates() {
+    use minijinja_aot::{Audit, Options};
+    let opts = Options::default();
+    assert!(empty_catalog::templates().is_empty());
+    assert!(empty_catalog::lookup("abc", opts).is_none());
+    assert_eq!(catalog::templates().len(), 5);
+    for source in ["aa", "é", "bb", "{{ x }}", "{{ x }}\r\n"] {
+        let t = catalog::lookup(source, opts).unwrap();
+        assert!(t.matches(source, opts));
+        let copy = source.to_string();
+        assert!(std::ptr::eq(t, catalog::lookup(&copy, opts).unwrap()));
+    }
+    for miss in ["cc", "zz", "{{ y }}", "{{ x }}\n", "{{x}}"] {
+        assert!(catalog::lookup(miss, opts).is_none());
+    }
+    for different in [
+        Options {
+            trim_blocks: true,
+            ..opts
+        },
+        Options {
+            lstrip_blocks: true,
+            ..opts
+        },
+        Options {
+            keep_trailing_newline: true,
+            ..opts
+        },
+        Options {
+            text_only_generation: true,
+            ..opts
+        },
+    ] {
+        assert!(catalog::lookup("aa", different).is_none());
+    }
+    let shared = catalog::lookup("{{ x }}", opts).unwrap();
+    let isolated = shared.fork();
+    let ctx = serde_json::json!({"x":"abc"});
+    assert_eq!(
+        isolated.audit_against(&ctx, "abd"),
+        Audit::Mismatch { byte: 2 }
+    );
+    assert_eq!(isolated.audit_against(&ctx, "abc"), Audit::Quarantined);
+    assert_eq!(shared.audit_against(&ctx, "abc"), Audit::Matched);
+    assert!(
+        !shared
+            .with_template("unused", "")
+            .unwrap()
+            .matches("{{ x }}", opts)
+    );
+}

@@ -28,6 +28,7 @@ OPTIONS
   --trim-blocks              Remove the first newline following a block
   --lstrip-blocks            Strip indentation before a block
   --keep-trailing-newline    Retain the final newline of the template
+  --text-only-generation     Render Hugging Face generation blocks without masks
   --strict-native            Require verified native output
   --iterations N             Benchmark rounds (default 100)
   -h, --help                 Show this help
@@ -104,6 +105,7 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Args>> {
             Some("--trim-blocks") => options.trim_blocks = true,
             Some("--lstrip-blocks") => options.lstrip_blocks = true,
             Some("--keep-trailing-newline") => options.keep_trailing_newline = true,
+            Some("--text-only-generation") => options.text_only_generation = true,
             Some("--strict-native") if context_arg || mode == Mode::Serve => strict = true,
             Some("-o" | "--output") if mode == Mode::Compile && output.is_none() => {
                 output = Some(PathBuf::from(args.next().ok_or("missing output file")?));
@@ -389,6 +391,24 @@ mod tests {
 
     fn args(s: &str) -> Result<Args> {
         parse(s.split_whitespace().map(OsString::from))?.ok_or("expected command".into())
+    }
+
+    #[test]
+    fn generation_text_is_opt_in_for_every_command() {
+        for command in [
+            "compile t",
+            "inspect t",
+            "reflect t",
+            "prepare t",
+            "serve t",
+            "run t c",
+            "bench t c",
+        ] {
+            assert!(!args(command).unwrap().options.text_only_generation);
+            let enabled = args(&format!("{command} --text-only-generation")).unwrap();
+            assert!(enabled.options.text_only_generation);
+        }
+        assert!(args("compile t --text-only-generation=false").is_err());
     }
 
     #[test]

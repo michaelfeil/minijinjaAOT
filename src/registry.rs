@@ -39,7 +39,7 @@ pub struct Registry {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Route {
-    /// Exact match on source bytes and whitespace flags. VM checked on every render.
+    /// Exact match on source bytes and all syntax flags. VM checked on every render.
     CheckedAot,
     /// VM-only, with configured budgets. No native candidate is attempted.
     BoundedVm,
@@ -121,7 +121,7 @@ impl Registry {
                 .ok_or_else(|| invalid("template bundle exceeds source byte limit"))?;
         }
         let root = reflect(source, options)?;
-        let mut env = options.owned_environment(source.to_owned())?;
+        let mut env = options.owned_environment(source)?;
         env.set_debug(false);
         env.set_fuel(Some(self.limits.fuel));
         let mut metadata = BTreeMap::new();
@@ -129,7 +129,7 @@ impl Registry {
             if name == "template" || metadata.contains_key(name) {
                 return Err(invalid("duplicate template name"));
             }
-            env.add_template_owned(name.to_owned(), text.to_owned())?;
+            options.add_source(&mut env, name, text)?;
             metadata.insert(name.to_owned(), reflect(text, options)?);
         }
         Ok(Loaded {

@@ -154,7 +154,7 @@ impl Template {
     fn environment(&self) -> Result<Environment<'static>, Error> {
         let mut env = self.options.environment(self.source)?;
         for &(name, source) in &self.dependencies {
-            env.add_template(name, source)?;
+            self.options.add_source(&mut env, name, source)?;
         }
         for &(name, f) in &self.helpers {
             env.add_function(name, move |args: minijinja::value::Rest<Value>| f(&args));

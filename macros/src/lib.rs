@@ -13,7 +13,8 @@ use syn::parse::{Parse, ParseStream};
 use syn::{Error, Ident, LitBool, LitStr, Result, Token, parse_macro_input};
 
 /// Compile a string literal, e.g. `template!("Hello {{ name }}", trim_blocks = true)`.
-/// The three whitespace flags default to false.
+/// All flags default to false. Set `text_only_generation = true` to render
+/// Hugging Face generation blocks without generating an assistant mask.
 #[proc_macro]
 pub fn template(tokens: TokenStream) -> TokenStream {
     expand(parse_macro_input!(tokens as Input), false)
@@ -23,6 +24,7 @@ pub fn template(tokens: TokenStream) -> TokenStream {
 
 /// Compile a UTF-8 file relative to the calling package's manifest directory.
 /// Cargo tracks changes to the file. Paths must stay within the package.
+/// Supports the same whitespace and generation flags as [`template!`].
 ///
 /// `template_file!("templates/message.j2", trim_blocks = true, lstrip_blocks = true)`
 #[proc_macro]
@@ -59,10 +61,11 @@ impl Parse for Input {
                 "trim_blocks" => &mut options.trim_blocks,
                 "lstrip_blocks" => &mut options.lstrip_blocks,
                 "keep_trailing_newline" => &mut options.keep_trailing_newline,
+                "text_only_generation" => &mut options.text_only_generation,
                 _ => {
                     return Err(Error::new(
                         key.span(),
-                        "expected trim_blocks, lstrip_blocks or keep_trailing_newline",
+                        "expected trim_blocks, lstrip_blocks, keep_trailing_newline or text_only_generation",
                     ));
                 }
             };
@@ -150,11 +153,28 @@ mod tests {
     }
 
     #[test]
+    fn generation_text_is_opt_in() {
+        let parse = |s| {
+            syn::parse_str::<Input>(s)
+                .unwrap()
+                .options
+                .text_only_generation
+        };
+        assert!(!parse(r#""t""#));
+        assert!(!parse(r#""t", text_only_generation = false"#));
+        assert!(parse(
+            r#""t", text_only_generation = true, trim_blocks = true,"#
+        ));
+    }
+
+    #[test]
     fn reject_invalid_inputs() {
         for text in [
             "some_variable",
             r#""t", unknown = false"#,
             r#""t", trim_blocks = 1"#,
+            r#""t", text_only_generation = "true""#,
+            r#""t", text_only_generation = true, text_only_generation = false"#,
             r#""t", trim_blocks = false, trim_blocks = true"#,
         ] {
             assert!(syn::parse_str::<Input>(text).is_err(), "{text}");

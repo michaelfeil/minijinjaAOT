@@ -27,7 +27,7 @@ template=validation/templates/chat.j2
 | When the source becomes known | API | What happens |
 | --- | --- | --- |
 | Application build | `template!`, `template_file!`, `compile` | Generate Rust and embed reflection metadata. Deployed applications need no Cargo or template files. |
-| Model startup, prebuilt source | `Registry::load_trusted` | Check exact source bytes and all whitespace flags against registered templates. A miss uses the bounded VM. |
+| Model startup, prebuilt source | `Registry::load_trusted` | Check exact source bytes and all syntax flags against registered templates. A miss uses the bounded VM. |
 | Model startup, new trusted source | `mjaot prepare`, `mjaot serve` | Build and cache a Rust executable locally. Reuse one process across JSON Lines requests. |
 | External or changing source | `Registry::load`, `Registry::load_bundle` | Parse, reflect and retain a VM template. Enforce input, output and fuel limits even for a registered source. |
 
@@ -36,6 +36,12 @@ template=validation/templates/chat.j2
 `reflect(source, options)?` returns the metadata for an in-memory string. The CLI's `reflect` command prints it as JSON without emitting Rust. `inspect` additionally reports generated optimizations and possible VM guards. At build time, use `compile(source, options)?.reflection`. At runtime, `template.reflection()?` decodes the embedded metadata once. `loaded.reflection()` exposes metadata on either route.
 
 The report includes undeclared variables and dotted paths from MiniJinja, syntactic name references including locals, macros and their parameters, filters, tests, functions, methods, blocks and named dependencies. It flags computed callees and dependencies. Reflection sees branches that may never execute. Computed keys, runtime types, helper behavior and the contents of other templates cannot be inferred in general. Treat this as inspection data. Never use it to authorize access or remove request fields.
+
+### Hugging Face generation blocks
+
+For text output, opt in with `--text-only-generation` on any CLI command, `text_only_generation = true` in either macro or `Options { text_only_generation: true, ..Default::default() }` in Rust. This accepts `{% generation %}...{% endgeneration %}` and reports the number of regions in `generation_blocks`.
+
+The lexer identifies statement tags, leaving quoted text, comments and raw blocks intact. The compiler and VM see an always-true conditional with the same whitespace controls and byte offsets. Source matching uses the original bytes and the explicit option. Stock syntax remains the default. This mode does **not** produce assistant token masks or implement Python extensions in general.
 
 ### Embed a renderer
 

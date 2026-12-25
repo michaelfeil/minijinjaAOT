@@ -36,13 +36,9 @@ fn main() {
                 .unwrap()
                 .to_str()
                 .unwrap();
-            // The chat corpus uses these exact Hugging Face mask annotations.
-            // No mask is requested. Keep their whitespace controls on both paths.
-            let source = fs::read_to_string(p)
-                .unwrap()
-                .replace("{%- generation ", "{%- if true ")
-                .replace("{%- endgeneration ", "{%- endif ");
+            let source = fs::read_to_string(p).unwrap();
             let opts = Options {
+                text_only_generation: true,
                 trim_blocks: true,
                 lstrip_blocks: true,
                 ..Options::default()

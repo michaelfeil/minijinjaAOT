@@ -45,6 +45,7 @@ fn main() {
             trim_blocks: name == "whitespace_trimmed",
             lstrip_blocks: name == "whitespace_trimmed",
             keep_trailing_newline: name == "whitespace_kept",
+            ..Options::default()
         };
         let file = if name.starts_with("whitespace") {
             "whitespace"

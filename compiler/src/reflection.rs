@@ -14,6 +14,9 @@ use std::{
 /// Dependencies are listed without loading referenced templates.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Reflection {
+    /// Explicitly enabled text-only generation blocks in this source.
+    #[serde(default)]
+    pub generation_blocks: usize,
     /// All syntactic variable reads, including locals, call targets and
     /// dynamic subscripts. This over-approximates possible context reads.
     pub references: BTreeSet<String>,
@@ -41,14 +44,17 @@ pub struct Reflection {
 
 /// Inspect the parsed template without generating Rust or executing the template.
 pub fn reflect(source: &str, options: Options) -> Result<Reflection, Error> {
-    analyze(source, options).map(|(_, reflection)| reflection)
+    let (lowered, blocks) = options.lowered(source)?;
+    analyze(&lowered, options, blocks).map(|(_, reflection)| reflection)
 }
 
 pub(crate) fn analyze(
     source: &str,
     options: Options,
+    generation_blocks: usize,
 ) -> Result<(Spanned<Template<'_>>, Reflection), Error> {
-    let env = options.environment(source)?;
+    let mut env = options.configured_environment()?;
+    env.add_template("template", source)?;
     let template = env.get_template("template")?;
     // MiniJinja reparses internally on every undeclared_variables call. A
     // dotted path always starts with its undeclared root, so one call suffices.
@@ -62,6 +68,7 @@ pub(crate) fn analyze(
         })
         .collect();
     let mut reflection = Reflection {
+        generation_blocks,
         variables,
         paths: paths.into_iter().collect(),
         ..Reflection::default()
@@ -92,6 +99,13 @@ impl fmt::Display for Reflection {
         }
         for (name, args) in &self.macros {
             write!(f, "\nMacro {name}({})", args.join(", "))?;
+        }
+        if self.generation_blocks > 0 {
+            write!(
+                f,
+                "\nText-only generation blocks {}",
+                self.generation_blocks
+            )?;
         }
         if self.dynamic_calls {
             write!(f, "\nCalls include computed targets")?;

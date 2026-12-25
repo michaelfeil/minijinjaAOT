@@ -254,7 +254,7 @@ impl<'t, 's> Compiler<'t, 's> {
         names.retain(|n| !scope.locals.contains_key(n));
         setup += &self.locals(names, &mut scope);
         let body = self.block(&m.body, &scope);
-        format!("fn macro{id}<'a>(ctx:&'a Json,at:&::minijinja_aot::rt::Trace<'a>,g:&[V<'a>],active:&[bool],depth:usize,mut args:[V<'a>;{count}])->Option<V<'a>>{{
+        format!("fn macro{id}<'a>(ctx:&'a Json,at:&::minijinja_aot::rt::Trace<'_>,g:&[V<'a>],active:&[bool],depth:usize,mut args:[V<'a>;{count}])->Option<V<'a>>{{
             if depth>16 {{return None;}}
             {setup}
             let mut out=String::new();

@@ -212,7 +212,6 @@ mod tests {
 
     fn trace() -> Trace<'static> {
         Trace {
-            binding: None,
             probes: Default::default(),
             line: Default::default(),
             helpers: &[],

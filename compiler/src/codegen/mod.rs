@@ -109,7 +109,7 @@ pub fn template() -> &'static ::minijinja_aot::Template {{
     &TEMPLATE
 }}
 #[allow(unused, unreachable_code, clippy::all)]
-fn native<'a>(ctx: &'a ::minijinja_aot::rt::Json, at:&::minijinja_aot::rt::Trace<'a>) -> Option<String> {{
+fn native(ctx: &::minijinja_aot::rt::Json, at:&::minijinja_aot::rt::Trace<'_>) -> Option<String> {{
     use ::minijinja_aot::rt::{{self,V,Json}};
     {fns}
     if !ctx.is_object() {{ return None; }}

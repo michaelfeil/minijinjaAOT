@@ -6,7 +6,6 @@ pub use serde_json::Value as Json;
 use std::collections::HashMap;
 
 pub struct Trace<'a> {
-    pub(crate) binding: Option<(&'a str, &'a Json)>,
     pub(crate) probes: std::cell::RefCell<HashMap<usize, crate::probes::Index>>,
     pub(crate) line: std::cell::Cell<u16>,
     pub(crate) helpers: &'a [(&'static str, crate::Helper)],
@@ -14,19 +13,14 @@ pub struct Trace<'a> {
     pub(crate) iterable: Option<HostHook<IterableTest, BorrowedIterableTest>>,
     pub(crate) strftime_now: Option<crate::StrftimeNow>,
 }
-impl<'ctx> Trace<'ctx> {
+impl Trace<'_> {
     #[inline]
     pub fn set(&self, line: u16) {
         self.line.set(line)
     }
 
     #[inline]
-    pub fn root(&self, ctx: &'ctx Json, key: &str) -> Option<V<'ctx>> {
-        if let Some((name, value)) = self.binding
-            && name == key
-        {
-            return Some(V::json(value));
-        }
+    pub fn root<'a>(&self, ctx: &'a Json, key: &str) -> Option<V<'a>> {
         if let Some(v) = ctx.get(key) {
             return Some(V::json(v));
         }

@@ -53,7 +53,7 @@ pub(crate) struct HostHook<F, B> {
 
 /// The host's `strftime_now` callback. Use a fixed clock for repeatable audits.
 pub type StrftimeNow = fn(&str) -> Result<Value, Error>;
-type Native = for<'a> fn(&'a Json, &rt::Trace<'a>) -> Option<String>;
+type Native = fn(&Json, &rt::Trace<'_>) -> Option<String>;
 
 /// Outcome of comparing generated code against MiniJinja. No input bytes
 /// or output fragments are retained in diagnostics.
@@ -115,23 +115,8 @@ pub fn render_or_else<E>(
     context: &Json,
     fallback: impl FnOnce() -> Result<String, E>,
 ) -> Result<Rendered, E> {
-    render_with_binding_or_else(candidate, context, None, fallback)
-}
-
-/// Supply an immutable, separately owned JSON value for one existing root
-/// key. A placeholder in the context keeps the normal name-shadowing checks
-/// valid. The fallback must use the same value for that key. The template
-/// retains no reference to the binding after this call.
-#[inline]
-pub fn render_with_binding_or_else<E>(
-    candidate: Option<&Template>,
-    context: &Json,
-    binding: Option<(&str, &Json)>,
-    fallback: impl FnOnce() -> Result<String, E>,
-) -> Result<Rendered, E> {
     if let Some(t) = candidate
-        && binding.is_none_or(|(name, _)| context.get(name).is_some())
-        && let Ok(output) = t.attempt(context, binding)
+        && let Ok(output) = t.attempt(context)
         && !t.is_quarantined()
     {
         return Ok(Rendered {
@@ -394,7 +379,7 @@ impl Template {
     /// reference renderer. Keep its original bytes and errors authoritative.
     /// Never run a candidate on a reference error, including fuel exhaustion.
     pub fn audit_against(&self, ctx: &Json, output: &str) -> Audit {
-        let candidate = match self.attempt(ctx, None) {
+        let candidate = match self.attempt(ctx) {
             Ok(candidate) => candidate,
             Err(audit) => return audit,
         };
@@ -410,12 +395,11 @@ impl Template {
         Audit::Mismatch { byte }
     }
 
-    fn attempt(&self, ctx: &Json, binding: Option<(&str, &Json)>) -> Result<String, Audit> {
+    fn attempt(&self, ctx: &Json) -> Result<String, Audit> {
         if self.is_quarantined() {
             return Err(Audit::Quarantined);
         }
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.checked(ctx, binding)))
-        {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.native_checked(ctx))) {
             Ok(Ok(output)) => Ok(output),
             Ok(Err(line)) => Err(Audit::Guard { line }),
             Err(_) => {
@@ -454,12 +438,7 @@ impl Template {
     /// The error is the last statement entered before falling back (1-based).
     /// Zero means the input failed a guard before the first statement.
     pub fn native_checked(&self, context: &Json) -> Result<String, u16> {
-        self.checked(context, None)
-    }
-
-    fn checked(&self, context: &Json, binding: Option<(&str, &Json)>) -> Result<String, u16> {
         let trace = rt::Trace {
-            binding,
             probes: Default::default(),
             line: std::cell::Cell::new(0),
             helpers: &self.helpers,

@@ -100,27 +100,15 @@ fn borrowed_json_checks_depth_size_and_host_errors() {
 }
 
 #[test]
-fn borrowed_root_is_per_render_and_respects_local_shadowing() {
-    use minijinja_aot::{Backend, render_with_binding_or_else};
+fn root_is_per_render_and_respects_local_shadowing() {
+    use minijinja_aot::{Backend, render_or_else};
     let t = minijinja_aot::template!(
         "{% macro label(xs) %}{{xs[0].key}}{% endmacro %}{{label(rows)}}{% for rows in ['shadow'] %}{{rows}}{% endfor %}{{ rows | length }}"
     );
-    let ctx = minijinja_aot::serde_json::json!({"rows":null});
     for key in ["a", "β", "a"] {
-        let v = minijinja_aot::serde_json::json!([{"key":key}]);
-        let result =
-            render_with_binding_or_else(Some(t), &ctx, Some(("rows", &v)), || Err(())).unwrap();
+        let ctx = minijinja_aot::serde_json::json!({"rows":[{"key":key}]});
+        let result = render_or_else(Some(t), &ctx, || Err(())).unwrap();
         assert_eq!(result.backend, Backend::Native);
-        assert_eq!(
-            result.output,
-            t.render_vm(&minijinja_aot::serde_json::json!({"rows":v}))
-                .unwrap()
-        );
+        assert_eq!(result.output, t.render_vm(&ctx).unwrap());
     }
-    let empty = minijinja_aot::serde_json::json!({});
-    let r = render_with_binding_or_else(Some(t), &empty, Some(("rows", &ctx)), || {
-        Ok::<_, ()>("vm".to_string())
-    })
-    .unwrap();
-    assert_eq!(r.backend, Backend::Fallback);
 }

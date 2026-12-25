@@ -1,24 +1,32 @@
 //! Implementation support for generated modules. Rebuild modules when updating the compiler.
+pub use crate::probes::Suffix;
 pub use crate::value::V;
+use crate::{BorrowedIterableTest, BorrowedJsonFilter, HostHook, IterableTest, JsonFilter};
 pub use serde_json::Value as Json;
 use std::collections::HashMap;
 
 pub struct Trace<'a> {
+    pub(crate) binding: Option<(&'a str, &'a Json)>,
     pub(crate) probes: std::cell::RefCell<HashMap<usize, crate::probes::Index>>,
     pub(crate) line: std::cell::Cell<u16>,
     pub(crate) helpers: &'a [(&'static str, crate::Helper)],
-    pub(crate) tojson: Option<crate::JsonFilter>,
-    pub(crate) iterable: Option<crate::IterableTest>,
+    pub(crate) tojson: Option<HostHook<JsonFilter, BorrowedJsonFilter>>,
+    pub(crate) iterable: Option<HostHook<IterableTest, BorrowedIterableTest>>,
     pub(crate) strftime_now: Option<crate::StrftimeNow>,
 }
-impl Trace<'_> {
+impl<'ctx> Trace<'ctx> {
     #[inline]
     pub fn set(&self, line: u16) {
         self.line.set(line)
     }
 
     #[inline]
-    pub fn root<'a>(&self, ctx: &'a Json, key: &str) -> Option<V<'a>> {
+    pub fn root(&self, ctx: &'ctx Json, key: &str) -> Option<V<'ctx>> {
+        if let Some((name, value)) = self.binding
+            && name == key
+        {
+            return Some(V::json(value));
+        }
         if let Some(v) = ctx.get(key) {
             return Some(V::json(v));
         }
@@ -31,10 +39,13 @@ impl Trace<'_> {
     }
 
     pub fn iterable(&self, obj: &V<'_>) -> Option<bool> {
-        match self.iterable {
-            Some(test) => Some(test(&obj.export(&mut 100_000, 64)?)),
-            None => obj.test("iterable"),
+        let Some(test) = self.iterable else {
+            return obj.test("iterable");
+        };
+        if let (V::Json(value), Some(borrowed)) = (obj, test.borrowed) {
+            return Some(borrowed(value));
         }
+        Some((test.vm)(&obj.export(&mut 100_000, 64)?))
     }
 
     pub fn tojson<'a>(&self, obj: &V<'a>, pos: &[V<'a>], kw: &[(&str, V<'a>)]) -> Option<V<'a>> {
@@ -50,7 +61,6 @@ impl Trace<'_> {
             return None;
         }
         let mut budget = 100_000;
-        let value = obj.export(&mut budget, 64)?;
         let mut args = Vec::with_capacity(kw.len());
         for (name, arg) in kw {
             if args.iter().any(|(key, _)| key == name) {
@@ -58,7 +68,14 @@ impl Trace<'_> {
             }
             args.push((*name, arg.export(&mut budget, 64)?));
         }
-        let text = filter(value, args.into_iter().collect()).ok()?;
+        let kwargs = args.into_iter().collect();
+        let text = if let (V::Json(value), Some(borrowed)) = (obj, filter.borrowed) {
+            check_json(value, &mut budget, 64)?;
+            borrowed(value, kwargs)
+        } else {
+            (filter.vm)(obj.export(&mut budget, 64)?, kwargs)
+        }
+        .ok()?;
         V::import_string(&text)
     }
 
@@ -77,6 +94,21 @@ impl Trace<'_> {
             .map(|x| x.export(&mut budget, 64))
             .collect::<Option<Vec<_>>>()?;
         V::import(&f(&args).ok()?, 64)
+    }
+}
+
+// A recursive host serializer must not see an unbounded JSON subtree.
+fn check_json(value: &Json, remaining: &mut usize, depth: u8) -> Option<()> {
+    *remaining = remaining.checked_sub(1)?;
+    let next = depth.checked_sub(1)?;
+    match value {
+        Json::Array(items) => items
+            .iter()
+            .try_for_each(|v| check_json(v, remaining, next)),
+        Json::Object(map) => map
+            .values()
+            .try_for_each(|v| check_json(v, remaining, next)),
+        _ => Some(()),
     }
 }
 

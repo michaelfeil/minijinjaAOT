@@ -2,6 +2,53 @@
 use crate::rt::{Trace, V};
 use std::{collections::HashMap, ops::Range};
 
+/// One slot per compiled suffix predicate. Keep an owning reference to views
+/// so an allocator cannot recycle their identity during a render.
+#[derive(Default)]
+pub struct Suffix<'a> {
+    source: Option<V<'a>>,
+    // One past the last match, or zero when no position matched.
+    end: usize,
+}
+
+impl<'a> Suffix<'a> {
+    pub fn any(
+        &mut self,
+        seq: V<'a>,
+        start: i64,
+        mut test: impl FnMut(V<'a>) -> Option<bool>,
+    ) -> Option<bool> {
+        use serde_json::Value as Json;
+        let same = match (&self.source, &seq) {
+            (Some(V::Json(old)), V::Json(new)) => std::ptr::eq(*old, *new),
+            (Some(V::View(old)), V::View(new)) => std::rc::Rc::ptr_eq(old, new),
+            _ => false,
+        };
+        let len = seq.len()?;
+        if !same {
+            // Never skip an error or freeze a mutable projection. Views
+            // created by slicing the JSON input retain their borrowed rows.
+            match &seq {
+                V::Json(Json::Array(a)) if a.iter().all(Json::is_object) => {}
+                V::View(a) if a.iter().all(|r| matches!(r, V::Json(Json::Object(_)))) => {}
+                _ => return None,
+            }
+            let mut end = 0;
+            for i in (0..len).rev() {
+                if test(seq.at(i)?)? {
+                    end = i + 1;
+                    break;
+                }
+            }
+            self.end = end;
+            self.source = Some(seq);
+        }
+        let n = i64::try_from(len).ok()?;
+        let lo = if start < 0 { (n + start).max(0) } else { start };
+        Some(self.end > usize::try_from(lo).ok()?)
+    }
+}
+
 // Most keys are unique. Allocate a list of positions only on a duplicate.
 enum Bucket {
     One(usize),
@@ -165,6 +212,7 @@ mod tests {
 
     fn trace() -> Trace<'static> {
         Trace {
+            binding: None,
             probes: Default::default(),
             line: Default::default(),
             helpers: &[],

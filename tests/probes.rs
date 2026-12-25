@@ -82,3 +82,70 @@ fn scalar_queries_work_with_dot_and_bracket_keys() {
         "{% for query in labels %}{% for index in range(things|length) %}{% if query == things[index]['k'] %}{{loop.index}}{% endif %}{% endfor %}{% endfor %}"
     );
 }
+
+#[test]
+fn literal_get_matches_preserve_loop_indices_and_last_write() {
+    macro_rules! run {
+        ($src:literal) => {{
+            let c = compile($src, Options::default()).unwrap();
+            assert_eq!(c.report.indexed_joins, 1);
+            let t=template!($src);
+            let ctx=json!({"asks":[{"which":"a"},{"which":"missing"},{"which":"b"}],
+                "rows":[{"key":"a","value":"1"},{"key":"b","value":"2"},{"key":"a","value":"3"}]});
+            assert_eq!(t.native_checked(&ctx).unwrap(), t.render_vm(&ctx).unwrap());
+            let missing=json!({"asks":[{}],"rows":[{"key":null,"value":"null"}]});
+            assert!(t.native_checked(&missing).is_err());
+            assert_eq!(t.render_direct(&missing).unwrap().output,t.render_vm(&missing).unwrap());
+        }}
+    }
+    run!(
+        "{% for ask in asks %}{% set n=namespace(x='-') %}{% for r in rows %}{% if r.get('key') == ask.get('which') %}{{loop.index}}{% set n.x=r.value %}{% endif %}{% endfor %}{{n.x}}{% endfor %}"
+    );
+    run!(
+        "{% for ask in asks %}{% for r in rows %}{% if ask.get('which') == r.get('key') %}{{loop.revindex}}{% endif %}{% endfor %}{% endfor %}"
+    );
+}
+
+#[test]
+fn suffix_existence_respects_bounds_view_identity_and_nonmatches() {
+    macro_rules! run {
+        ($src:literal) => {{
+            let c=compile($src, Options::default()).unwrap();
+            assert_eq!(c.report.reverse_scans,1);
+            let t=template!($src);
+            let ctx=json!({"groups":[[{},{"x":"a"},{"x":"a","ignore":false},{}],[{},{"x":"b"}],[{},{"x":"a"},{"x":"a"}]],
+                          "starts":[0,1,2,-1,-50,20]});
+            assert_eq!(t.native_checked(&ctx).unwrap(), t.render_vm(&ctx).unwrap());
+        }}
+    }
+    run!(
+        "{% for rows in groups %}{% for n in starts %}{% set flag=namespace(ok=false) %}{% for row in rows[n:] %}{% if row.x == 'a' and 'ignore' not in row %}{% set flag.ok=true %}{% endif %}{% endfor %}{{flag.ok}}{% endfor %}{% endfor %}"
+    );
+    run!(
+        "{% for g in groups %}{% set rows=g[1:] %}{% for r in rows %}{% set flag=namespace(ok=false) %}{% for row in rows[loop.index:] %}{% if row.x == 'a' and 'ignore' not in row %}{% set flag.ok=true %}{% endif %}{% endfor %}{{flag.ok}}{% endfor %}{% endfor %}"
+    );
+}
+
+#[test]
+fn avoid_unsound_get_and_suffix_optimizations() {
+    for s in [
+        "{% for a in asks %}{% for r in rows %}{% if r.get('x') == a.get(r.k) %}X{% endif %}{% endfor %}{% endfor %}",
+        "{% for a in asks %}{% for r in rows %}{% if r.get('x') == r.get('y') %}X{% endif %}{% endfor %}{% endfor %}",
+        "{% for a in asks %}{% for r in rows[loop.index:] %}{% if r.x == 'a' %}{% set n.ok=r.x %}{% endif %}{% endfor %}{% endfor %}",
+        "{% for a in asks %}{% for r in rows[loop.index:] %}{% if r.x == a.get('x') %}{% set n.ok=true %}{% endif %}{% endfor %}{% endfor %}",
+        "{% for a in asks %}{% for r in rows[loop.index:] %}{% if r.x == 'a' %}{% set n.ok=true %}WORK{% endif %}{% endfor %}{% endfor %}",
+    ] {
+        let c = compile(s, Options::default()).unwrap();
+        assert_eq!((c.report.indexed_joins, c.report.reverse_scans), (0, 0));
+    }
+}
+
+#[test]
+fn empty_true_arm_stops_once_the_external_guard_is_true() {
+    let t = template!(
+        "{% set s=namespace(done=false) %}{% for r in rows %}{% if s.done %}{% elif r.x %}{% set s.done=true %}{% else %}{{loop.index}}{% endif %}{% endfor %}"
+    );
+    let ctx = json!({"rows":[{}, {}, {"x":true},{}]});
+    assert_eq!(t.native_checked(&ctx).unwrap(), "12");
+    assert_eq!(t.native_checked(&ctx).unwrap(), t.render_vm(&ctx).unwrap());
+}

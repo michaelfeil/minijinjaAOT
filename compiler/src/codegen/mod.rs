@@ -87,6 +87,11 @@ pub fn compile(source: &str, options: Options) -> Result<Artifact, Error> {
         )
     };
     let initial = initial.join(",");
+    let suffixes = c
+        .suffix_slots
+        .iter()
+        .map(|id| format!("let mut suffix{id}=rt::Suffix::default();\n"))
+        .collect::<String>();
     let Options {
         trim_blocks,
         lstrip_blocks,
@@ -104,7 +109,7 @@ pub fn template() -> &'static ::minijinja_aot::Template {{
     &TEMPLATE
 }}
 #[allow(unused, unreachable_code, clippy::all)]
-fn native(ctx: &::minijinja_aot::rt::Json, at:&::minijinja_aot::rt::Trace<'_>) -> Option<String> {{
+fn native<'a>(ctx: &'a ::minijinja_aot::rt::Json, at:&::minijinja_aot::rt::Trace<'a>) -> Option<String> {{
     use ::minijinja_aot::rt::{{self,V,Json}};
     {fns}
     if !ctx.is_object() {{ return None; }}
@@ -112,6 +117,7 @@ fn native(ctx: &::minijinja_aot::rt::Json, at:&::minijinja_aot::rt::Trace<'_>) -
     let mut active = [false; {count}];
     let depth = 0usize;
     let mut out = String::with_capacity({hint});
+    {suffixes}
     {body}
     Some(out)
 }}
@@ -152,6 +158,7 @@ struct Compiler<'t, 's> {
     macro_calls: usize,
     // Identical pure key and residual macros share one immutable array index.
     projection_sites: BTreeMap<(&'s str, Option<&'s str>), usize>,
+    suffix_slots: Vec<usize>,
     ambiguous: bool,
 }
 

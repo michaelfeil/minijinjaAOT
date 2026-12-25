@@ -154,7 +154,7 @@ impl<'t, 's> Compiler<'t, 's> {
         if let Some((owner, key)) = field(&a.target)
             && let Expr::BinOp(b) = &a.expr
             && matches!(b.op, BinOpKind::Add)
-            && field(&b.left) == Some((owner, key))
+            && let Some(method) = tail_update(&b.left, owner, key)
             && let Expr::List(l) = &b.right
             && let [item] = l.items.as_slice()
         {
@@ -167,7 +167,7 @@ impl<'t, 's> Compiler<'t, 's> {
             {
                 self.report.list_appends += 1;
                 let receiver = self.read(owner, s);
-                return format!("({receiver}).append_field({key:?},{rhs})?;");
+                return format!("({receiver}).{method}({key:?},{rhs})?;");
             }
         }
         let value = self.expr(&a.expr, s);
@@ -254,7 +254,7 @@ impl<'t, 's> Compiler<'t, 's> {
         names.retain(|n| !scope.locals.contains_key(n));
         setup += &self.locals(names, &mut scope);
         let body = self.block(&m.body, &scope);
-        format!("fn macro{id}<'a>(ctx:&'a Json,at:&::minijinja_aot::rt::Trace<'_>,g:&[V<'a>],active:&[bool],depth:usize,mut args:[V<'a>;{count}])->Option<V<'a>>{{
+        format!("fn macro{id}<'a>(ctx:&'a Json,at:&::minijinja_aot::rt::Trace<'a>,g:&[V<'a>],active:&[bool],depth:usize,mut args:[V<'a>;{count}])->Option<V<'a>>{{
             if depth>16 {{return None;}}
             {setup}
             let mut out=String::new();
@@ -266,6 +266,9 @@ impl<'t, 's> Compiler<'t, 's> {
     fn for_loop(&mut self, f: &ForLoop<'s>, s: &Scope<'s>) -> String {
         self.report.loops += 1;
         let id = self.id();
+        if let Some(code) = self.suffix_loop(f, s, id) {
+            return code;
+        }
         let mut is_range = false;
         let mut code = if let Expr::Call(call) = &f.iter
             && matches!(&call.expr,Expr::Var(fun) if fun.id=="range")
@@ -334,6 +337,9 @@ impl<'t, 's> Compiler<'t, 's> {
             code += &format!("if !rt::can_reverse_scan(&seq{id}){{return None;}}");
             range = format!("({range}).rev()");
             stop = "break;";
+        } else if !is_range && let Some(probe) = self.position_loop(f, s, id) {
+            self.report.indexed_joins += 1;
+            range = probe;
         } else if let Some(probe) = self.probe_loop(f, s, id, is_range) {
             self.report.indexed_joins += 1;
             range = probe;
@@ -359,11 +365,19 @@ impl<'t, 's> Compiler<'t, 's> {
             let cond = self.expr(&c.expr, &sub);
             let yes = self.block(&c.true_body, &sub);
             format!("if ({cond}).truth()?{{{yes}{stop}}}")
-        } else if let Some(c) = invariant_guard(f) {
+        } else if let Some((c, inverted)) = invariant_guard(f) {
             self.report.early_stops += 1;
             let cond = self.expr(&c.expr, &sub);
-            let yes = self.block(&c.true_body, &sub);
-            format!("if !({cond}).truth()?{{break;}} {yes}")
+            let body = self.block(
+                if inverted {
+                    &c.false_body
+                } else {
+                    &c.true_body
+                },
+                &sub,
+            );
+            let negate = if inverted { "" } else { "!" };
+            format!("if {negate}({cond}).truth()?{{break;}} {body}")
         } else {
             self.block(&f.body, &sub)
         };
@@ -549,14 +563,25 @@ fn reverse_scan(f: &ForLoop) -> bool {
 // first false test implies all subsequent iterations are empty. Input
 // sequences are concrete and side-effect free and the target cannot alias
 // the guard binding. A loop-local reassignment resets on each iteration.
-fn invariant_guard<'a, 's>(f: &'a ForLoop<'s>) -> Option<&'a IfCond<'s>> {
-    let (name, c) = simple_predicate(f)?;
+fn invariant_guard<'a, 's>(f: &'a ForLoop<'s>) -> Option<(&'a IfCond<'s>, bool)> {
+    let Expr::Var(target) = &f.target else {
+        return None;
+    };
+    let [Stmt::IfCond(c)] = f.body.as_slice() else {
+        return None;
+    };
+    if f.filter_expr.is_some()
+        || f.recursive
+        || !(c.true_body.is_empty() || c.false_body.is_empty())
+    {
+        return None;
+    }
     let guard = match &c.expr {
         Expr::UnaryOp(u) if matches!(u.op, UnaryOpKind::Not) => &u.expr,
         x => x,
     };
     let (owner, _) = field(guard)?;
-    (owner != name && owner != "loop").then_some(c)
+    (owner != target.id && owner != "loop").then_some((c, c.true_body.is_empty()))
 }
 
 fn has_text(e: &Expr) -> bool {
@@ -566,4 +591,95 @@ fn has_text(e: &Expr) -> bool {
         Expr::BinOp(b) if matches!(b.op, BinOpKind::Concat) => true,
         _ => false,
     }
+}
+
+// A namespace assignment of loop.index0 under equality remembers the
+// last match. A trailing `and dest.field is none` remembers the first.
+// Recheck the selected row in the original loop, with its original index.
+impl<'t, 's> Compiler<'t, 's> {
+    fn position_loop(&mut self, f: &ForLoop<'s>, s: &Scope<'s>, id: usize) -> Option<String> {
+        fn and<'a, 's>(expr: &'a Expr<'s>) -> Option<(&'a Expr<'s>, &'a Expr<'s>)> {
+            let Expr::BinOp(op) = expr else { return None };
+            matches!(op.op, BinOpKind::ScAnd).then_some((&op.left, &op.right))
+        }
+
+        let (row, cond) = simple_predicate(f)?;
+        let [Stmt::Set(set)] = &cond.true_body[..] else {
+            return None;
+        };
+        let dest = field(&set.target)?;
+        if row == "loop"
+            || dest.0 == row
+            || dest.0 == "loop"
+            || field(&set.expr)? != ("loop", "index0")
+        {
+            return None;
+        }
+        let (test, first) = match and(&cond.expr) {
+            Some((test, Expr::Test(t)))
+                if t.name == "none" && t.args.is_empty() && field(&t.expr) == Some(dest) =>
+            {
+                (test, true)
+            }
+            _ => (&cond.expr, false),
+        };
+        let (guard, test) = and(test).map_or((None, test), |(g, t)| (Some(g), t));
+        let (a, b) = eq(test)?;
+        let is_row = |e: &Expr<'_>| matches!(e, Expr::Var(v) if v.id == row);
+        let query = if is_row(a) {
+            b
+        } else if is_row(b) {
+            a
+        } else {
+            return None;
+        };
+        // For a string query this filter is an identity. A non-string
+        // variable fails the runtime index guard and keeps the full scan.
+        let query = match query {
+            Expr::Filter(t) if t.name == "string" && t.args.is_empty() => t.expr.as_ref()?,
+            _ => query,
+        };
+        if let Some(g) = guard
+            && !is_row(g)
+            && !matches!((g, query), (Expr::UnaryOp(u), Expr::Var(v))
+                if matches!(u.op, UnaryOpKind::Not)
+                    && matches!(&u.expr, Expr::Test(t) if t.name=="none" && t.args.is_empty()
+                        && matches!(&t.expr, Expr::Var(x) if x.id == v.id)))
+        {
+            return None;
+        }
+        // Never skip an impure query or hoist an aliased namespace read.
+        let check = match query {
+            Expr::Var(v) if v.id!=row && v.id!="loop" => String::new(),
+            Expr::Call(c) if matches!(c.args.len(),1|2) &&
+                c.args.iter().all(|arg| matches!(arg, CallArg::Pos(Expr::Const(k)) if k.value.as_str().is_some())) => {
+                let (owner,"get") = field(&c.expr)? else {return None};
+                if owner == row || owner == "loop" || !matches!(c.expr,Expr::GetAttr(_)) {return None;}
+                let obj = self.read(owner,s);
+                format!("if !matches!({obj},V::Map(_)|V::Json(Json::Object(_))){{return None;}}")
+            }
+            _ => return None,
+        };
+        let expr = self.expr(query, s);
+        Some(format!(
+            "seq{id}.position_scan({first},||{{{check}Some({expr})}})?"
+        ))
+    }
+}
+
+// Restrict replacement to the unit-stride slice that drops the final item.
+fn tail_update(lhs: &Expr<'_>, owner: &str, key: &str) -> Option<&'static str> {
+    if field(lhs) == Some((owner, key)) {
+        return Some("append_field");
+    }
+    let Expr::Slice(slice) = lhs else { return None };
+    if slice.start.is_some() || slice.step.is_some() || field(&slice.expr) != Some((owner, key)) {
+        return None;
+    }
+    let Expr::UnaryOp(stop) = slice.stop.as_ref()? else {
+        return None;
+    };
+    (matches!(stop.op, UnaryOpKind::Neg)
+        && matches!(&stop.expr, Expr::Const(c) if c.value.is_integer() && c.value.as_i64()==Some(1)))
+        .then_some("replace_tail")
 }

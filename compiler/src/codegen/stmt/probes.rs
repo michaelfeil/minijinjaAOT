@@ -51,6 +51,43 @@ fn indexed<'a, 's>(expr: &'a Expr<'s>, index: &str) -> Option<&'a Expr<'s>> {
     (var(&a.subscript_expr) == Some(index)).then_some(&a.expr)
 }
 
+// Only the mapping method with a literal key and no default. Evaluating a
+// computed argument early could move side effects across a loop boundary.
+fn get_owner<'s>(e: &Expr<'s>) -> Option<&'s str> {
+    let Expr::Call(call) = e else { return None };
+    let Expr::GetAttr(method) = &call.expr else {
+        return None;
+    };
+    let [CallArg::Pos(Expr::Const(k))] = &call.args[..] else {
+        return None;
+    };
+    (method.name == "get" && k.value.as_str().is_some()).then_some(var(&method.expr)?)
+}
+
+// A suffix can be reduced to the final matching position if the predicate
+// observes only its row, and every hit performs the same idempotent write.
+fn row_predicate(e: &Expr<'_>, row: &str) -> bool {
+    let is_string = |x: &Expr| matches!(x,Expr::Const(c) if c.value.as_str().is_some());
+    if let Some((l, r)) = eq(e) {
+        return field(l).is_some_and(|(owner, _)| owner == row) && is_string(r);
+    }
+    match e {
+        Expr::Compare(c) if c.ops.len() == 1 => {
+            matches!(c.ops[0].op, CompareOpKind::In | CompareOpKind::NotIn)
+                && is_string(&c.expr)
+                && var(&c.ops[0].expr) == Some(row)
+        }
+        Expr::BinOp(b) if matches!(b.op, BinOpKind::ScAnd | BinOpKind::ScOr) => {
+            row_predicate(&b.left, row) && row_predicate(&b.right, row)
+        }
+        Expr::BinOp(b) if matches!(b.op, BinOpKind::In) => {
+            is_string(&b.left) && var(&b.right) == Some(row)
+        }
+        Expr::UnaryOp(u) if matches!(u.op, UnaryOpKind::Not) => row_predicate(&u.expr, row),
+        _ => false,
+    }
+}
+
 // A continue on a matching row can bypass the terminating test. The next
 // nonmatch would then have to run it. Leave such loops entirely alone.
 fn reaches_tail(body: &[Stmt<'_>]) -> bool {
@@ -84,6 +121,49 @@ fn counter_owner<'s>(stmt: &Stmt<'s>) -> Option<&'s str> {
 }
 
 impl<'t, 's> Compiler<'t, 's> {
+    pub(super) fn suffix_loop(
+        &mut self,
+        f: &ForLoop<'s>,
+        s: &Scope<'s>,
+        id: usize,
+    ) -> Option<String> {
+        if s.in_macro || s.loop_id.is_none() || !f.else_body.is_empty() {
+            return None;
+        }
+        let Expr::Slice(slice) = &f.iter else {
+            return None;
+        };
+        let start = slice.start.as_ref()?;
+        if slice.stop.is_some() || slice.step.is_some() || var(&slice.expr).is_none() {
+            return None;
+        }
+        let (row, cond) = simple_predicate(f)?;
+        let [Stmt::Set(set)] = &cond.true_body[..] else {
+            return None;
+        };
+        let (owner, _) = field(&set.target)?;
+        if row == "loop"
+            || owner == row
+            || owner == "loop"
+            || !matches!(set.expr, Expr::Const(_))
+            || !row_predicate(&cond.expr, row)
+        {
+            return None;
+        }
+        let src = self.expr(&slice.expr, s);
+        let begin = self.expr(start, s);
+        let mut projection = s.clone();
+        projection.locals.insert(row, "record".into());
+        projection.maybe_unbound.remove(row);
+        let test = self.expr(&cond.expr, &projection);
+        let hit = self.block(&cond.true_body, s);
+        self.suffix_slots.push(id);
+        self.report.reverse_scans += 1;
+        Some(format!(
+            "if suffix{id}.any({src},({begin}).as_i64()?,|record|({test}).truth())?{{{hit}}}"
+        ))
+    }
+
     pub(super) fn pure_macro_arg<'a>(
         &self,
         e: &'a Expr<'s>,
@@ -187,6 +267,35 @@ impl<'t, 's> Compiler<'t, 's> {
             _ => return None,
         };
         let (left, right) = eq(&cond.expr)?;
+        if !range
+            && prefix.is_empty()
+            && residual.is_empty()
+            && !keep_first
+            && let (Some(a), Some(b)) = (get_owner(left), get_owner(right))
+        {
+            let (key, needle, owner) = if a == row {
+                (left, right, b)
+            } else if b == row {
+                (right, left, a)
+            } else {
+                return None;
+            };
+            // Namespace writes through aliases can change a later comparison.
+            // Probe only immutable JSON on both sides. The normal loop body
+            // still runs for every hit, including duplicate keys, in order.
+            if locals.contains(owner) {
+                return None;
+            }
+            let receiver = self.read(owner, outer);
+            let key = self.expr(key, &projection);
+            let needle = self.expr(needle, outer);
+            return Some(format!(
+                "{{if !matches!({receiver},V::Json(Json::Object(_))){{return None;}}
+                at.probe({id},&seq{id},0..seq{id}.len()?,&({needle}),false,|absolute|{{
+                    let record=seq{id}.at(absolute)?;Some({key})
+                }})?}}"
+            ));
+        }
         let (key, needle) = match prefix {
             [] if var(right).is_some() && var(left).is_none() => (left, right),
             [] if var(left).is_some() && var(right).is_none() => (right, left),

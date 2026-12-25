@@ -6,27 +6,57 @@ mod filters;
 use serde_json::Value as Json;
 use std::{
     cell::{OnceCell, RefCell},
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fmt::Write,
     rc::Rc,
 };
 
 type Fields<'a> = BTreeMap<String, V<'a>>;
-type StringIndex = HashSet<Rc<str>>;
+// First and last occurrence support both guarded and overwriting updates.
+type StringIndex = HashMap<Rc<str>, (usize, usize)>;
 
 // A short linear scan is cheaper than allocating and hashing small lists.
 const INDEX_MIN_LEN: usize = 16;
 
-/// Immutable list concatenations can be extended in place while unaliased.
+/// Each immutable concatenation sees a fixed prefix of an append-only buffer.
+/// A new branch from an older prefix detaches before writing.
 /// Only checked, namespace-free values are admitted to this representation.
 #[derive(Clone, Debug)]
 pub struct Accumulator<'a> {
-    values: Vec<V<'a>>,
+    values: Rc<RefCell<Vec<V<'a>>>>,
+    len: usize,
     height: u8,
     merge_depth: u8,
     // Empty until the first string probe. A populated None marks a mixed
     // list permanently. Rc::make_mut clones the index with its list snapshot.
     strings: OnceCell<Option<Box<StringIndex>>>,
+}
+
+impl<'a> Accumulator<'a> {
+    fn new(values: Vec<V<'a>>, height: u8, merge_depth: u8) -> Self {
+        Self {
+            len: values.len(),
+            values: Rc::new(RefCell::new(values)),
+            height,
+            merge_depth,
+            strings: OnceCell::new(),
+        }
+    }
+
+    fn index(&self) -> Option<&StringIndex> {
+        if self.len < INDEX_MIN_LEN {
+            return None;
+        }
+        self.strings
+            .get_or_init(|| {
+                let mut index = StringIndex::with_capacity(self.len);
+                for (i, value) in self.values.borrow()[..self.len].iter().enumerate() {
+                    index.entry(value.shared_str()?).or_insert((i, i)).1 = i;
+                }
+                Some(Box::new(index))
+            })
+            .as_deref()
+    }
 }
 
 // MiniJinja 3.1 materializes a sequence beyond MergeSeq::MAX_DEPTH.
@@ -172,17 +202,24 @@ impl<'a> V<'a> {
     // Bound both stack depth and total work on DAGs of aliased containers.
     // Borrowed JSON has no references to render-local namespaces.
     fn checked_height(&self) -> Option<u8> {
-        fn visit(v: &V<'_>, depth: u8, budget: &mut usize) -> Option<u8> {
+        self.checked_contents().map(|(height, _)| height)
+    }
+
+    fn checked_contents(&self) -> Option<(u8, bool)> {
+        fn visit(v: &V<'_>, depth: u8, budget: &mut usize, nested: &mut bool) -> Option<u8> {
             *budget = budget.checked_sub(1)?;
             let child = depth.checked_sub(1)?;
             let mut height = 0;
             let mut check = |x: &V<'_>| {
-                height = height.max(visit(x, child, budget)? + 1);
+                height = height.max(visit(x, child, budget, nested)? + 1);
                 Some(())
             };
             match v {
                 V::Namespace(_) => return None,
-                V::Accum(a) => return (a.height <= depth).then_some(a.height),
+                V::Accum(a) => {
+                    *nested = true;
+                    return (a.height <= depth).then_some(a.height);
+                }
                 V::List(items) | V::View(items) => items.iter().try_for_each(check)?,
                 V::Pair(pair) => pair.iter().try_for_each(check)?,
                 V::Map(entries) => {
@@ -195,7 +232,9 @@ impl<'a> V<'a> {
             }
             Some(height)
         }
-        visit(self, 64, &mut 65536)
+        let mut nested = false;
+        let height = visit(self, 64, &mut 65536, &mut nested)?;
+        Some((height, nested))
     }
 
     fn merge_depth(&self) -> u8 {
@@ -210,6 +249,15 @@ impl<'a> V<'a> {
     /// Snapshot aliases retain their old contents. Repeated appends check
     /// only the new item and reuse both allocation and validation metadata.
     pub fn append_field(&self, key: &str, item: Self) -> Option<()> {
+        self.update_tail(key, item, false)
+    }
+
+    /// Implements `ns.x = ns.x[:-1] + [item]`, including an empty prefix.
+    pub fn replace_tail(&self, key: &str, item: Self) -> Option<()> {
+        self.update_tail(key, item, true)
+    }
+
+    fn update_tail(&self, key: &str, item: Self, replace: bool) -> Option<()> {
         let Self::Namespace(fields) = self else {
             return None;
         };
@@ -224,29 +272,44 @@ impl<'a> V<'a> {
             _ if slot.is_sequence() && !matches!(slot, Self::Pair(_)) => {
                 let height = height.max(slot.checked_height()?);
                 let mut values = slot.iter_values()?;
+                if replace {
+                    values.pop();
+                }
                 values.push(item);
-                *slot = Self::Accum(Rc::new(Accumulator {
-                    values,
-                    height,
-                    merge_depth: 1,
-                    strings: OnceCell::new(),
-                }));
+                *slot = Self::Accum(Rc::new(Accumulator::new(values, height, 1)));
                 return Some(());
             }
             _ => return None,
         };
         acc.height = acc.height.max(height);
-        acc.merge_depth = (acc.merge_depth + 1) % (MAX_MERGE_DEPTH + 1);
+        if replace {
+            // The slice resets merge depth, and the previous last item
+            // may have been the only occurrence of a key.
+            acc.len = acc.len.saturating_sub(1);
+            acc.merge_depth = 1;
+            acc.strings.take();
+        } else {
+            acc.merge_depth = (acc.merge_depth + 1) % (MAX_MERGE_DEPTH + 1);
+        }
         if let Some(index) = acc.strings.get_mut()
             && let Some(strings) = index.as_mut()
         {
             if let Some(key) = item.shared_str() {
-                strings.insert(key);
+                strings.entry(key).or_insert((acc.len, acc.len)).1 = acc.len;
             } else {
                 *index = None;
             }
         }
-        acc.values.push(item);
+        // A shared backing buffer may itself occur inside the item. Detach
+        // before storing it, and do not inherit an older snapshot's suffix.
+        if Rc::get_mut(&mut acc.values).is_none() {
+            let prefix = acc.values.borrow()[..acc.len].to_vec();
+            acc.values = Rc::new(RefCell::new(prefix));
+        }
+        let values = Rc::get_mut(&mut acc.values)?.get_mut();
+        values.truncate(acc.len);
+        values.push(item);
+        acc.len += 1;
         Some(())
     }
 
@@ -382,7 +445,7 @@ impl<'a> V<'a> {
     pub fn len(&self) -> Option<usize> {
         Some(match self {
             Self::List(s) | Self::View(s) => s.len(),
-            Self::Accum(a) => a.values.len(),
+            Self::Accum(a) => a.len,
             Self::Pair(_) => 2,
             Self::Json(Json::Array(s)) => s.len(),
             Self::Json(Json::Object(s)) => s.len(),
@@ -400,7 +463,7 @@ impl<'a> V<'a> {
     pub fn at(&self, index: usize) -> Option<Self> {
         match self {
             Self::List(s) | Self::View(s) => s.get(index).cloned(),
-            Self::Accum(a) => a.values.get(index).cloned(),
+            Self::Accum(a) => a.values.borrow()[..a.len].get(index).cloned(),
             Self::Pair(s) => s.get(index).cloned(),
             Self::Json(Json::Array(s)) => s.get(index).map(Self::json),
             _ => Some(Self::owned(self.as_str()?.chars().nth(index)?.to_string())),
@@ -410,7 +473,7 @@ impl<'a> V<'a> {
     pub fn iter_values(&self) -> Option<Vec<Self>> {
         Some(match self {
             Self::List(s) | Self::View(s) => s.to_vec(),
-            Self::Accum(a) => a.values.to_vec(),
+            Self::Accum(a) => a.values.borrow()[..a.len].to_vec(),
             Self::Pair(s) => s.to_vec(),
             Self::Json(Json::Array(s)) => s.iter().map(Self::json).collect(),
             Self::Json(Json::Object(s)) => s.keys().map(|key| Self::text(key)).collect(),
@@ -743,6 +806,28 @@ impl<'a> V<'a> {
         Some(self.scalar()? == rhs.scalar()?)
     }
 
+    /// An exact first/last position assignment needs at most one iteration.
+    /// The generated loop rechecks its original predicate and writes the
+    /// original index. Mixed lists and non-string queries keep the full scan.
+    pub fn position_scan(
+        &self,
+        first: bool,
+        needle: impl FnOnce() -> Option<Self>,
+    ) -> Option<std::ops::Range<usize>> {
+        if let Self::Accum(acc) = self
+            && let Some(index) = acc.index()
+            && let Some(value) = needle()
+            && let Some(text) = value.as_str()
+        {
+            let Some(&(lo, hi)) = index.get(text) else {
+                return Some(0..0);
+            };
+            let i = if first { lo } else { hi };
+            return Some(i..i + 1);
+        }
+        Some(0..self.len()?)
+    }
+
     fn contains(&self, needle: &Self) -> Option<bool> {
         if let Some(text) = self.as_str() {
             return Some(text.contains(needle.as_str()?));
@@ -753,17 +838,10 @@ impl<'a> V<'a> {
         // Only string/string equality is guaranteed to reduce to byte
         // equality. Keep the ordered, fallible comparison for all other cases.
         if let Self::Accum(acc) = self
-            && acc.values.len() >= INDEX_MIN_LEN
             && let Some(text) = needle.as_str()
-            && let Some(index) = acc.strings.get_or_init(|| {
-                acc.values
-                    .iter()
-                    .map(Self::shared_str)
-                    .collect::<Option<StringIndex>>()
-                    .map(Box::new)
-            })
+            && let Some(index) = acc.index()
         {
-            return Some(index.contains(text));
+            return Some(index.contains_key(text));
         }
         if self.is_sequence() {
             for i in 0..self.len()? {
@@ -804,17 +882,31 @@ impl<'a> V<'a> {
                 if matches!(self, Self::Pair(_)) || matches!(rhs, Self::Pair(_)) {
                     return None;
                 }
-                let height = self.checked_height()?.max(rhs.checked_height()?);
-                let mut items = self.iter_values()?;
-                items.extend(rhs.iter_values()?);
+                let (rhs_height, nested) = rhs.checked_contents()?;
+                let height = self.checked_height()?.max(rhs_height);
                 let merge_depth =
                     (self.merge_depth().max(rhs.merge_depth()) + 1) % (MAX_MERGE_DEPTH + 1);
-                Self::Accum(Rc::new(Accumulator {
-                    values: items,
-                    height,
-                    merge_depth,
-                    strings: OnceCell::new(),
-                }))
+                // Repeated appends inside immutable records cannot take
+                // ownership of the previous field. Share only the tail of
+                // the latest prefix, and only if the RHS has no accumulator
+                // anywhere in it (otherwise it may reference this buffer).
+                if let Self::Accum(acc) = self
+                    && !nested
+                    && let Ok(mut values) = acc.values.try_borrow_mut()
+                    && values.len() == acc.len
+                {
+                    values.extend(rhs.iter_values()?);
+                    return Some(Self::Accum(Rc::new(Accumulator {
+                        values: acc.values.clone(),
+                        len: values.len(),
+                        height,
+                        merge_depth,
+                        strings: OnceCell::new(),
+                    })));
+                }
+                let mut items = self.iter_values()?;
+                items.extend(rhs.iter_values()?);
+                Self::Accum(Rc::new(Accumulator::new(items, height, merge_depth)))
             }
             "~" => {
                 let mut s = String::new();
@@ -1005,6 +1097,64 @@ mod tests {
             ns.append_field("xs", V::int(i)).unwrap();
         }
         assert_eq!(before, address());
+    }
+
+    #[test]
+    fn append_only_prefixes_preserve_branches_and_never_introduce_a_back_edge() {
+        let start = V::list(vec![V::text("a"); INDEX_MIN_LEN]);
+        let append = |xs: &V<'static>, item| xs.binary("+", &V::list(vec![item])).unwrap();
+        let storage = |xs: &V<'static>| {
+            let V::Accum(a) = xs else {
+                panic!("expected accumulator")
+            };
+            Rc::downgrade(&a.values)
+        };
+        let xs = append(&start, V::text("b"));
+        let ys = append(&xs, V::text("c"));
+        assert!(storage(&xs).ptr_eq(&storage(&ys)));
+        assert!(xs.at(INDEX_MIN_LEN + 1).is_none());
+        assert_eq!(xs.contains(&V::text("c")), Some(false));
+        assert_eq!(ys.contains(&V::text("c")), Some(true));
+        let branch = append(&xs, V::text("d"));
+        assert!(!storage(&branch).ptr_eq(&storage(&ys)));
+        assert_eq!(branch.at(INDEX_MIN_LEN + 1).unwrap().as_str(), Some("d"));
+        let nested = V::dict(None, vec![("prefix", xs.clone())]).unwrap();
+        let child = append(&ys, nested);
+        assert!(!storage(&ys).ptr_eq(&storage(&child)));
+        let weak = storage(&ys);
+        drop((xs, ys, child));
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn tail_writes_detach_and_update_the_string_index() {
+        let seed = V::list(vec![V::text("x"); INDEX_MIN_LEN]);
+        let head = seed.binary("+", &V::list(vec![V::text("end")])).unwrap();
+        let suffix = head.binary("+", &V::list(vec![V::text("hidden")])).unwrap();
+        let ns = V::namespace(vec![("keys", head)]);
+        let range =
+            |v: &V<'static>, first, key| v.position_scan(first, || Some(V::text(key))).unwrap();
+        let snapshot = ns.attr("keys").unwrap();
+        assert_eq!(range(&snapshot, true, "x"), 0..1);
+        assert_eq!(
+            range(&snapshot, false, "x"),
+            INDEX_MIN_LEN - 1..INDEX_MIN_LEN
+        );
+        ns.replace_tail("keys", V::text("x")).unwrap();
+        let replaced = ns.attr("keys").unwrap();
+        assert_eq!(
+            range(&replaced, false, "x"),
+            INDEX_MIN_LEN..INDEX_MIN_LEN + 1
+        );
+        assert_eq!(range(&replaced, false, "end"), 0..0);
+        assert_eq!(snapshot.contains(&V::text("end")), Some(true));
+        assert_eq!(suffix.contains(&V::text("hidden")), Some(true));
+        assert_eq!(replaced.contains(&V::text("hidden")), Some(false));
+        ns.append_field("keys", V::text("x")).unwrap();
+        assert_eq!(
+            range(&ns.attr("keys").unwrap(), false, "x"),
+            INDEX_MIN_LEN + 1..INDEX_MIN_LEN + 2
+        );
     }
 
     #[test]

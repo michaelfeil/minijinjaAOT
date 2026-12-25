@@ -37,11 +37,23 @@ use std::sync::{
 pub type Helper = fn(&[Value]) -> Result<Value, Error>;
 /// A host's pure JSON formatter. Native and VM calls share the same function.
 pub type JsonFilter = fn(Value, minijinja::value::Kwargs) -> Result<Value, Error>;
+/// A formatter equivalent to `JsonFilter` for JSON containers and numbers.
+/// It receives the original input without allocating a MiniJinja value tree.
+pub type BorrowedJsonFilter = fn(&Json, minijinja::value::Kwargs) -> Result<Value, Error>;
 /// A host's pure implementation of the Jinja `iterable` test.
 pub type IterableTest = fn(&Value) -> bool;
+/// An iterable test equivalent to `IterableTest` on borrowed JSON inputs.
+pub type BorrowedIterableTest = fn(&Json) -> bool;
+
+#[derive(Clone, Copy)]
+struct HostHook<F, B> {
+    vm: F,
+    borrowed: Option<B>,
+}
+
 /// The host's `strftime_now` callback. Use a fixed clock for repeatable audits.
 pub type StrftimeNow = fn(&str) -> Result<Value, Error>;
-type Native = fn(&Json, &rt::Trace<'_>) -> Option<String>;
+type Native = for<'a> fn(&'a Json, &rt::Trace<'a>) -> Option<String>;
 
 /// Outcome of comparing generated code against MiniJinja. No input bytes
 /// or output fragments are retained in diagnostics.
@@ -103,8 +115,23 @@ pub fn render_or_else<E>(
     context: &Json,
     fallback: impl FnOnce() -> Result<String, E>,
 ) -> Result<Rendered, E> {
+    render_with_binding_or_else(candidate, context, None, fallback)
+}
+
+/// Supply an immutable, separately owned JSON value for one existing root
+/// key. A placeholder in the context keeps the normal name-shadowing checks
+/// valid. The fallback must use the same value for that key. The template
+/// retains no reference to the binding after this call.
+#[inline]
+pub fn render_with_binding_or_else<E>(
+    candidate: Option<&Template>,
+    context: &Json,
+    binding: Option<(&str, &Json)>,
+    fallback: impl FnOnce() -> Result<String, E>,
+) -> Result<Rendered, E> {
     if let Some(t) = candidate
-        && let Ok(output) = t.attempt(context)
+        && binding.is_none_or(|(name, _)| context.get(name).is_some())
+        && let Ok(output) = t.attempt(context, binding)
         && !t.is_quarantined()
     {
         return Ok(Rendered {
@@ -126,8 +153,8 @@ pub struct Template {
     native: Native,
     dependencies: Vec<(&'static str, &'static str)>,
     helpers: Vec<(&'static str, Helper)>,
-    tojson: Option<JsonFilter>,
-    iterable: Option<IterableTest>,
+    tojson: Option<HostHook<JsonFilter, BorrowedJsonFilter>>,
+    iterable: Option<HostHook<IterableTest, BorrowedIterableTest>>,
     strftime_now: Option<StrftimeNow>,
     vm: OnceLock<Environment<'static>>,
     quarantined: AtomicBool,
@@ -184,14 +211,47 @@ impl Template {
     /// should return a string and must be deterministic and side-effect free.
     pub fn with_tojson(&self, filter: JsonFilter) -> Self {
         let mut renderer = self.fork();
-        renderer.tojson = Some(filter);
+        renderer.tojson = Some(HostHook {
+            vm: filter,
+            borrowed: None,
+        });
+        renderer
+    }
+
+    /// Avoid re-materializing an input tree for a host JSON formatter.
+    /// Both callbacks must produce identical results, including string safety.
+    /// Computed inputs always use the VM callback.
+    pub fn with_borrowed_tojson(&self, filter: JsonFilter, borrowed: BorrowedJsonFilter) -> Self {
+        let mut renderer = self.fork();
+        renderer.tojson = Some(HostHook {
+            vm: filter,
+            borrowed: Some(borrowed),
+        });
         renderer
     }
 
     /// Match a host that overrides MiniJinja's iterable test.
     pub fn with_iterable(&self, test: IterableTest) -> Self {
         let mut renderer = self.fork();
-        renderer.iterable = Some(test);
+        renderer.iterable = Some(HostHook {
+            vm: test,
+            borrowed: None,
+        });
+        renderer
+    }
+
+    /// Test borrowed JSON containers without allocating their elements.
+    /// The callbacks must agree for every input passed to the borrowed test.
+    pub fn with_borrowed_iterable(
+        &self,
+        test: IterableTest,
+        borrowed: BorrowedIterableTest,
+    ) -> Self {
+        let mut renderer = self.fork();
+        renderer.iterable = Some(HostHook {
+            vm: test,
+            borrowed: Some(borrowed),
+        });
         renderer
     }
 
@@ -281,10 +341,10 @@ impl Template {
     fn environment(&self) -> Result<Environment<'static>, Error> {
         let mut env = self.options.environment(self.source)?;
         if let Some(filter) = self.tojson {
-            env.add_filter("tojson", filter);
+            env.add_filter("tojson", filter.vm);
         }
         if let Some(test) = self.iterable {
-            env.add_test("iterable", test);
+            env.add_test("iterable", test.vm);
         }
         if let Some(formatter) = self.strftime_now {
             env.add_function("strftime_now", formatter);
@@ -334,7 +394,7 @@ impl Template {
     /// reference renderer. Keep its original bytes and errors authoritative.
     /// Never run a candidate on a reference error, including fuel exhaustion.
     pub fn audit_against(&self, ctx: &Json, output: &str) -> Audit {
-        let candidate = match self.attempt(ctx) {
+        let candidate = match self.attempt(ctx, None) {
             Ok(candidate) => candidate,
             Err(audit) => return audit,
         };
@@ -350,11 +410,12 @@ impl Template {
         Audit::Mismatch { byte }
     }
 
-    fn attempt(&self, ctx: &Json) -> Result<String, Audit> {
+    fn attempt(&self, ctx: &Json, binding: Option<(&str, &Json)>) -> Result<String, Audit> {
         if self.is_quarantined() {
             return Err(Audit::Quarantined);
         }
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.native_checked(ctx))) {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.checked(ctx, binding)))
+        {
             Ok(Ok(output)) => Ok(output),
             Ok(Err(line)) => Err(Audit::Guard { line }),
             Err(_) => {
@@ -393,7 +454,12 @@ impl Template {
     /// The error is the last statement entered before falling back (1-based).
     /// Zero means the input failed a guard before the first statement.
     pub fn native_checked(&self, context: &Json) -> Result<String, u16> {
+        self.checked(context, None)
+    }
+
+    fn checked(&self, context: &Json, binding: Option<(&str, &Json)>) -> Result<String, u16> {
         let trace = rt::Trace {
+            binding,
             probes: Default::default(),
             line: std::cell::Cell::new(0),
             helpers: &self.helpers,

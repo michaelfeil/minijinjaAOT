@@ -46,7 +46,7 @@ pub type IterableTest = fn(&Value) -> bool;
 pub type BorrowedIterableTest = fn(&Json) -> bool;
 
 #[derive(Clone, Copy)]
-struct HostHook<F, B> {
+pub(crate) struct HostHook<F, B> {
     vm: F,
     borrowed: Option<B>,
 }

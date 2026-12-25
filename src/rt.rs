@@ -4,6 +4,7 @@ pub use serde_json::Value as Json;
 use std::collections::HashMap;
 
 pub struct Trace<'a> {
+    pub(crate) probes: std::cell::RefCell<HashMap<usize, crate::probes::Index>>,
     pub(crate) line: std::cell::Cell<u16>,
     pub(crate) helpers: &'a [(&'static str, crate::Helper)],
     pub(crate) tojson: Option<crate::JsonFilter>,
@@ -135,6 +136,15 @@ pub fn lazy_range(args: &[V<'_>]) -> Option<Range> {
 }
 
 impl Range {
+    /// Half-open absolute positions for a forward, unit-stride array scan.
+    pub fn bounds(&self) -> Option<(usize, usize)> {
+        if self.step != 1 {
+            return None;
+        }
+        let lo = usize::try_from(self.start).ok()?;
+        Some((lo, lo.checked_add(self.len)?))
+    }
+
     pub fn len(&self) -> Option<usize> {
         Some(self.len)
     }
@@ -202,14 +212,26 @@ pub fn metadata<'a>(seq: &impl Indexable<'a>, idx: usize, key: &str) -> Option<V
 #[derive(Default)]
 pub struct Join<'a> {
     source: Option<&'a Json>,
+    wrapper: Option<&'static str>,
     rows: HashMap<&'a str, Vec<usize>>,
 }
 impl<'a> Join<'a> {
+    pub fn projected(wrapper: &'static str) -> Self {
+        Self {
+            wrapper: Some(wrapper),
+            ..Self::default()
+        }
+    }
+
     pub fn matches(&mut self, source: &V<'a>, key: &str, needle: &V<'a>) -> Option<&[usize]> {
         let V::Json(array) = *source else { return None };
         if !self.source.is_some_and(|s| std::ptr::eq(s, array)) {
+            self.source = None;
             self.rows.clear();
             for (i, row) in array.as_array()?.iter().enumerate() {
+                // Index by the projected key but retain the original row's
+                // position. A present null wrapper must not use a flat key.
+                let row = self.wrapper.and_then(|k| row.get(k)).unwrap_or(row);
                 let id = row.get(key)?.as_str()?;
                 self.rows.entry(id).or_default().push(i);
             }

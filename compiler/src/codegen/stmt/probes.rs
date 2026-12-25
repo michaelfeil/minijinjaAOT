@@ -1,0 +1,239 @@
+//! Index scans whose only observable work is guarded by equality with a
+//! loop-invariant string. The same loop may be called through a macro rather
+//! than nested syntactically. Index lifetime is one render, keyed by site and
+//! the identity and bounds of an immutable JSON array.
+use super::{eq, field, *};
+
+fn var<'s>(e: &Expr<'s>) -> Option<&'s str> {
+    match e {
+        Expr::Var(v) if v.id != "loop" => Some(v.id),
+        _ => None,
+    }
+}
+
+// A projection may inspect only its parameter. In particular it cannot call
+// another function, read mutable captures, access a loop, or set a namespace.
+fn pure(e: &Expr<'_>, param: &str) -> bool {
+    match e {
+        Expr::Const(_) => true,
+        Expr::Var(v) => v.id == param,
+        Expr::GetAttr(a) => pure(&a.expr, param),
+        Expr::GetItem(a) => pure(&a.expr, param) && matches!(a.subscript_expr, Expr::Const(_)),
+        Expr::Test(t) => {
+            matches!(t.name, "defined" | "string" | "none")
+                && t.args.is_empty()
+                && pure(&t.expr, param)
+        }
+        Expr::BinOp(b) => {
+            matches!(b.op, BinOpKind::ScAnd | BinOpKind::ScOr)
+                && pure(&b.left, param)
+                && pure(&b.right, param)
+        }
+        _ => false,
+    }
+}
+
+fn pure_body(stmts: &[Stmt<'_>], param: &str) -> bool {
+    stmts.iter().all(|stmt| match stmt {
+        Stmt::EmitRaw(_) => true,
+        Stmt::EmitExpr(e) => pure(&e.expr, param),
+        Stmt::IfCond(c) => {
+            pure(&c.expr, param)
+                && pure_body(&c.true_body, param)
+                && pure_body(&c.false_body, param)
+        }
+        _ => false,
+    })
+}
+
+fn indexed<'a, 's>(expr: &'a Expr<'s>, index: &str) -> Option<&'a Expr<'s>> {
+    let Expr::GetItem(a) = expr else { return None };
+    (var(&a.subscript_expr) == Some(index)).then_some(&a.expr)
+}
+
+// A continue on a matching row can bypass the terminating test. The next
+// nonmatch would then have to run it. Leave such loops entirely alone.
+fn reaches_tail(body: &[Stmt<'_>]) -> bool {
+    body.iter().all(|stmt| match stmt {
+        Stmt::IfCond(c) => reaches_tail(&c.true_body) && reaches_tail(&c.false_body),
+        Stmt::ForLoop(f) => f.else_body.is_empty(),
+        Stmt::Set(_) | Stmt::EmitExpr(_) | Stmt::EmitRaw(_) | Stmt::Break(_) => true,
+        _ => false,
+    })
+}
+
+fn counter_owner<'s>(stmt: &Stmt<'s>) -> Option<&'s str> {
+    let Stmt::IfCond(c) = stmt else { return None };
+    if !matches!(&c.true_body[..], [Stmt::Break(_)]) || !c.false_body.is_empty() {
+        return None;
+    }
+    let expr = match &c.expr {
+        Expr::Compare(t)
+            if t.ops.len() == 1
+                && matches!(t.ops[0].op, CompareOpKind::Gt)
+                && matches!(t.ops[0].expr, Expr::Const(_)) =>
+        {
+            &t.expr
+        }
+        Expr::BinOp(t) if matches!(t.op, BinOpKind::Gt) && matches!(t.right, Expr::Const(_)) => {
+            &t.left
+        }
+        _ => return None,
+    };
+    Some(field(expr)?.0)
+}
+
+impl<'t, 's> Compiler<'t, 's> {
+    pub(super) fn pure_macro_arg<'a>(
+        &self,
+        e: &'a Expr<'s>,
+        scope: &Scope<'s>,
+    ) -> Option<&'a Expr<'s>> {
+        let Expr::Call(call) = e else { return None };
+        let name = var(&call.expr)?;
+        if scope.locals.contains_key(name) {
+            return None;
+        }
+        let (_, definition) = self.macros.get(name)?;
+        let [CallArg::Pos(arg)] = &call.args[..] else {
+            return None;
+        };
+        let [formal] = &definition.args[..] else {
+            return None;
+        };
+        (definition.defaults.is_empty() && pure_body(&definition.body, var(formal)?)).then_some(arg)
+    }
+
+    pub(super) fn probe_loop(
+        &mut self,
+        f: &ForLoop<'s>,
+        outer: &Scope<'s>,
+        id: usize,
+        range: bool,
+    ) -> Option<String> {
+        if f.recursive || f.filter_expr.is_some() || (!outer.in_macro && outer.loop_id.is_none()) {
+            return None;
+        }
+        let target = var(&f.target)?;
+        let mut body = &f.body[..];
+        let mut locals = BTreeSet::new();
+        assigned(body, &mut locals);
+        locals.insert(target);
+        let mut projection = outer.clone();
+        projection.locals.insert(
+            target,
+            if range {
+                "V::int(absolute as i64)"
+            } else {
+                "record"
+            }
+            .into(),
+        );
+        projection.maybe_unbound.remove(target);
+
+        // A range can index the row in a local binding, or directly in the
+        // key expression. Direct iteration already provides the row.
+        let mut source = None;
+        let mut row = target;
+        if range
+            && let [Stmt::Set(set), rest @ ..] = body
+            && let Some(array) = indexed(&set.expr, target)
+        {
+            source = Some(array);
+            row = var(&set.target)?;
+            if row == target {
+                return None;
+            }
+            projection.locals.insert(row, "record".into());
+            projection.maybe_unbound.remove(row);
+            body = rest;
+        }
+        if let [prefix @ .., last] = body
+            && let Some(owner) = counter_owner(last)
+        {
+            if owner == "loop" || locals.contains(owner) || !reaches_tail(prefix) {
+                return None;
+            }
+            body = prefix;
+        }
+
+        // A residual branch can contain arbitrary work. Preserve every row
+        // that takes it, merging them with matching indices in source order.
+        let mut residual = String::new();
+        if let [Stmt::IfCond(c)] = body
+            && !c.false_body.is_empty()
+        {
+            if (range && source.is_none())
+                || var(self.pure_macro_arg(&c.expr, &projection)?)? != row
+            {
+                return None;
+            }
+            let expr = self.expr(&c.expr, &projection);
+            residual = format!("if ({expr}).truth()? {{return Some(V::undefined());}}");
+            body = &c.false_body;
+        }
+        let (prefix, cond) = match body {
+            [prefix @ .., Stmt::IfCond(c)] if c.false_body.is_empty() => (prefix, c),
+            _ => return None,
+        };
+        let (left, right) = eq(&cond.expr)?;
+        let (key, needle) = match prefix {
+            [] if var(right).is_some() && var(left).is_none() => (left, right),
+            [] if var(left).is_some() && var(right).is_none() => (right, left),
+            [Stmt::Set(set)] if var(&set.target)? != row && var(&set.target)? != target => {
+                let name = var(&set.target)?;
+                if var(left) == Some(name) {
+                    (&set.expr, right)
+                } else if var(right) == Some(name) {
+                    (&set.expr, left)
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        };
+        let name = var(needle)?;
+        if locals.contains(name) {
+            return None;
+        }
+        let arg = self.pure_macro_arg(key, &projection)?;
+        if range && source.is_none() {
+            source = Some(indexed(arg, target)?);
+        } else if var(arg)? != row {
+            return None;
+        }
+
+        let (array, bounds) = if let Some(array) = source {
+            let owner = if let Some((owner, key)) = field(array) {
+                // A namespace may be rebound by a successful match. Admit
+                // only constant writes to a different field and control flow.
+                if !residual.is_empty()
+                    || !cond.true_body.iter().all(|stmt| match stmt {
+                        Stmt::Set(set) => {
+                            field(&set.target).is_some_and(|(_, k)| k != key)
+                                && matches!(set.expr, Expr::Const(_))
+                        }
+                        Stmt::Break(_) => true,
+                        _ => false,
+                    })
+                {
+                    return None;
+                }
+                owner
+            } else {
+                var(array)?
+            };
+            if locals.contains(owner) || owner == "loop" {
+                return None;
+            }
+            (self.expr(array, outer), format!("seq{id}.bounds()?"))
+        } else {
+            (format!("seq{id}.clone()"), format!("(0,seq{id}.len()?)"))
+        };
+        let key = self.expr(key, &projection);
+        let needle = self.read(name, outer);
+        Some(format!(
+            "{{let input={array};let (lo,hi)={bounds};at.probe({id},&input,lo,hi,&({needle}),|absolute|{{let record=input.at(absolute)?;{residual} Some({key})}})?}}"
+        ))
+    }
+}

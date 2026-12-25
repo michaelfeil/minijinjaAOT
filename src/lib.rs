@@ -10,6 +10,7 @@
 
 #[doc(hidden)]
 pub mod build_runner;
+mod probes;
 mod registry;
 mod runtime;
 pub use runtime::{RuntimeCompiler, RuntimeTemplate, Specialized, WorkerStatus};
@@ -393,6 +394,7 @@ impl Template {
     /// Zero means the input failed a guard before the first statement.
     pub fn native_checked(&self, context: &Json) -> Result<String, u16> {
         let trace = rt::Trace {
+            probes: Default::default(),
             line: std::cell::Cell::new(0),
             helpers: &self.helpers,
             tojson: self.tojson,

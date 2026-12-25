@@ -4,9 +4,18 @@
 //! Rust `None` so the caller can discard speculative output and use the VM.
 mod filters;
 use serde_json::Value as Json;
-use std::{cell::RefCell, collections::BTreeMap, fmt::Write, rc::Rc};
+use std::{
+    cell::{OnceCell, RefCell},
+    collections::{BTreeMap, HashSet},
+    fmt::Write,
+    rc::Rc,
+};
 
 type Fields<'a> = BTreeMap<String, V<'a>>;
+type StringIndex = HashSet<Rc<str>>;
+
+// A short linear scan is cheaper than allocating and hashing small lists.
+const INDEX_MIN_LEN: usize = 16;
 
 /// Immutable list concatenations can be extended in place while unaliased.
 /// Only checked, namespace-free values are admitted to this representation.
@@ -15,6 +24,9 @@ pub struct Accumulator<'a> {
     values: Vec<V<'a>>,
     height: u8,
     merge_depth: u8,
+    // Empty until the first string probe. A populated None marks a mixed
+    // list permanently. Rc::make_mut clones the index with its list snapshot.
+    strings: OnceCell<Option<Box<StringIndex>>>,
 }
 
 // MiniJinja 3.1 materializes a sequence beyond MergeSeq::MAX_DEPTH.
@@ -96,7 +108,7 @@ impl<'a> V<'a> {
     pub fn map(items: Vec<(Self, Self)>) -> Option<Self> {
         // Preserve insertion order. Non-string or duplicate keys require VM
         // key equivalence and insertion semantics.
-        let mut keys = std::collections::HashSet::with_capacity(items.len());
+        let mut keys = HashSet::with_capacity(items.len());
         for (key, _) in &items {
             if !keys.insert(key.as_str()?) {
                 return None;
@@ -214,6 +226,7 @@ impl<'a> V<'a> {
                     values,
                     height,
                     merge_depth: 1,
+                    strings: OnceCell::new(),
                 }));
                 return Some(());
             }
@@ -221,6 +234,15 @@ impl<'a> V<'a> {
         };
         acc.height = acc.height.max(height);
         acc.merge_depth = (acc.merge_depth + 1) % (MAX_MERGE_DEPTH + 1);
+        if let Some(index) = acc.strings.get_mut()
+            && let Some(strings) = index.as_mut()
+        {
+            if let Some(key) = item.shared_str() {
+                strings.insert(key);
+            } else {
+                *index = None;
+            }
+        }
         acc.values.push(item);
         Some(())
     }
@@ -244,6 +266,14 @@ impl<'a> V<'a> {
         match self {
             Self::Text(s) => Some(s),
             Self::Owned(s) | Self::Safe(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    fn shared_str(&self) -> Option<Rc<str>> {
+        match self {
+            Self::Text(s) => Some(Rc::from(*s)),
+            Self::Owned(s) | Self::Safe(s) => Some(s.clone()),
             _ => None,
         }
     }
@@ -502,11 +532,7 @@ impl<'a> V<'a> {
                 Some(self.at(idx).unwrap_or(Self::Undefined))
             }
             ("list", []) => Some(Self::list(self.iter_values()?)),
-            ("safe", []) => match self {
-                Self::Owned(s) | Self::Safe(s) => Some(Self::Safe(s.clone())),
-                Self::Text(s) => Some(Self::Safe(Rc::from(*s))),
-                _ => None,
-            },
+            ("safe", []) => self.shared_str().map(Self::Safe),
             ("string", []) if self.is_string() => Some(self.clone()),
             ("string", []) => {
                 let mut out = String::new();
@@ -721,6 +747,21 @@ impl<'a> V<'a> {
         if self.is_mapping() {
             return Some(self.lookup(needle.as_str()?)?.is_some());
         }
+        // Only string/string equality is guaranteed to reduce to byte
+        // equality. Keep the ordered, fallible comparison for all other cases.
+        if let Self::Accum(acc) = self
+            && acc.values.len() >= INDEX_MIN_LEN
+            && let Some(text) = needle.as_str()
+            && let Some(index) = acc.strings.get_or_init(|| {
+                acc.values
+                    .iter()
+                    .map(Self::shared_str)
+                    .collect::<Option<StringIndex>>()
+                    .map(Box::new)
+            })
+        {
+            return Some(index.contains(text));
+        }
         if self.is_sequence() {
             for i in 0..self.len()? {
                 if self.at(i)?.equal(needle)? {
@@ -769,6 +810,7 @@ impl<'a> V<'a> {
                     values: items,
                     height,
                     merge_depth,
+                    strings: OnceCell::new(),
                 }))
             }
             "~" => {
@@ -960,6 +1002,72 @@ mod tests {
             ns.append_field("xs", V::int(i)).unwrap();
         }
         assert_eq!(before, address());
+    }
+
+    #[test]
+    fn accumulated_string_membership_is_lazy_and_preserves_duplicates() {
+        let values = V::list((0..1024).map(|i| V::owned(i.to_string())).collect());
+        let suffix = V::list(vec![V::text("é"), V::Safe(Rc::from("é")), V::text("0")]);
+        let list = values.binary("+", &suffix).unwrap();
+        let V::Accum(acc) = &list else { panic!() };
+        assert_eq!(list.contains(&V::int(7)), Some(false));
+        assert!(acc.strings.get().is_none());
+
+        assert_eq!(list.contains(&V::owned("é".into())), Some(true));
+        let index = acc.strings.get().unwrap().as_ref().unwrap();
+        assert_eq!(index.len(), 1025);
+        for i in (0..1024).rev() {
+            let key = V::owned(i.to_string());
+            assert_eq!(key.binary("in", &list).unwrap().truth(), Some(true));
+            assert_eq!(key.binary("not in", &list).unwrap().truth(), Some(false));
+        }
+        assert_eq!(list.contains(&V::text("e\u{301}")), Some(false));
+        assert_eq!(list.len(), Some(1027));
+        assert!(list.at(1025).unwrap().is_safe());
+        assert_eq!(list.at(1026).unwrap().as_str(), Some("0"));
+    }
+
+    #[test]
+    fn string_index_tracks_appends_and_stays_with_its_snapshot() {
+        let ns = V::namespace(vec![("xs", V::list(vec![]))]);
+        for _ in 0..INDEX_MIN_LEN {
+            ns.append_field("xs", V::text("a")).unwrap();
+        }
+        let snapshot = ns.attr("xs").unwrap();
+        assert_eq!(snapshot.contains(&V::text("a")), Some(true));
+        let period = usize::from(MAX_MERGE_DEPTH) + 1;
+        for i in INDEX_MIN_LEN..=2 * period {
+            ns.append_field("xs", V::owned(i.to_string())).unwrap();
+            let current = ns.attr("xs").unwrap();
+            let key = V::owned(i.to_string());
+            assert_eq!(current.contains(&key), Some(true));
+            assert_eq!(snapshot.contains(&key), Some(false));
+            assert_eq!(
+                current.test("sequence"),
+                Some((i + 1).is_multiple_of(period))
+            );
+        }
+
+        let before = ns.attr("xs").unwrap();
+        ns.append_field("xs", V::int(7)).unwrap();
+        ns.append_field("xs", V::text("tail")).unwrap();
+        let mixed = ns.attr("xs").unwrap();
+        assert_eq!(before.contains(&V::text("tail")), Some(false));
+        assert_eq!(before.contains(&V::int(7)), Some(false));
+        assert_eq!(mixed.contains(&V::int(7)), Some(true));
+        assert_eq!(mixed.contains(&V::text("tail")), Some(true));
+        let V::Accum(acc) = mixed else { panic!() };
+        assert!(matches!(acc.strings.get(), Some(None)));
+    }
+
+    #[test]
+    fn mixed_accumulator_keeps_fallible_ordered_comparisons() {
+        let nested = V::list(vec![V::int(1)]);
+        let prefix = V::list(vec![V::text("x"); INDEX_MIN_LEN]);
+        let mixed = prefix.binary("+", &V::list(vec![nested.clone()])).unwrap();
+        assert_eq!(mixed.contains(&V::text("x")), Some(true));
+        assert_eq!(mixed.contains(&V::text("absent")), Some(false));
+        assert_eq!(mixed.contains(&nested), None);
     }
 
     #[test]

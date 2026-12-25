@@ -1,4 +1,5 @@
 use super::*;
+mod probes;
 
 impl<'t, 's> Compiler<'t, 's> {
     // Flatten string-producing expression trees at output sites only. No
@@ -159,7 +160,11 @@ impl<'t, 's> Compiler<'t, 's> {
         {
             let before = self.macro_calls;
             let rhs = self.expr(item, s);
-            if self.macro_calls == before {
+            if self.macro_calls == before
+                || self
+                    .pure_macro_arg(item, s)
+                    .is_some_and(|arg| matches!(arg, Expr::Var(_)))
+            {
                 self.report.list_appends += 1;
                 let receiver = self.read(owner, s);
                 return format!("({receiver}).append_field({key:?},{rhs})?;");
@@ -246,6 +251,7 @@ impl<'t, 's> Compiler<'t, 's> {
     fn for_loop(&mut self, f: &ForLoop<'s>, s: &Scope<'s>) -> String {
         self.report.loops += 1;
         let id = self.id();
+        let mut is_range = false;
         let mut code = if let Expr::Call(call) = &f.iter
             && matches!(&call.expr,Expr::Var(fun) if fun.id=="range")
             && !s.locals.contains_key("range")
@@ -256,6 +262,7 @@ impl<'t, 's> Compiler<'t, 's> {
             && let Some(args) = self.args(&call.args, s)
         {
             self.report.lazy_ranges += 1;
+            is_range = true;
             format!(
                 "if ctx.get(\"range\").is_some(){{return None;}}let seq{id}=rt::lazy_range(&[{args}])?;\n"
             )
@@ -297,7 +304,7 @@ impl<'t, 's> Compiler<'t, 's> {
         let mut stop = "";
         if let Some((parent, expected)) = s.join
             && expected == std::ptr::from_ref(f) as usize
-            && let Some((key, needle)) = join_key(f)
+            && let Some(JoinKey { key, needle, .. }) = join_key(f)
         {
             let (owner, _) = field(needle).expect("join requires a field");
             let receiver = self.read(owner, s);
@@ -312,14 +319,21 @@ impl<'t, 's> Compiler<'t, 's> {
             code += &format!("if !rt::can_reverse_scan(&seq{id}){{return None;}}");
             range = format!("({range}).rev()");
             stop = "break;";
+        } else if let Some(probe) = self.probe_loop(f, s, id, is_range) {
+            self.report.indexed_joins += 1;
+            range = probe;
         }
         sub.join = None;
         for child in &f.body {
             if let Stmt::ForLoop(inner) = child
-                && join_key(inner).is_some()
+                && let Some(join) = join_key(inner)
             {
                 sub.join = Some((id, std::ptr::from_ref(&**inner) as usize));
-                code += &format!("let mut join{id}=rt::Join::default();\n");
+                let constructor = match join.wrapper {
+                    Some(key) => format!("projected({key:?})"),
+                    None => "default()".into(),
+                };
+                code += &format!("let mut join{id}=rt::Join::{constructor};\n");
                 break;
             }
         }
@@ -400,14 +414,77 @@ fn simple_predicate<'a, 's>(f: &'a ForLoop<'s>) -> Option<(&'s str, &'a IfCond<'
     };
     (f.filter_expr.is_none() && !f.recursive && c.false_body.is_empty()).then_some((v.id, c))
 }
-fn join_key<'a, 's>(f: &'a ForLoop<'s>) -> Option<(&'a str, &'a Expr<'s>)> {
-    let (name, c) = simple_predicate(f)?;
+struct JoinKey<'a, 's> {
+    wrapper: Option<&'a str>,
+    key: &'a str,
+    needle: &'a Expr<'s>,
+}
+
+// A skipped row may only rebind the loop target, and only by unwrapping
+// the same literal field whose presence was tested. Truthiness is different
+// from presence for nulls and empty containers.
+fn projection<'a>(stmt: &'a Stmt<'_>, name: &str) -> Option<&'a str> {
+    let (target, test, value) = match stmt {
+        Stmt::IfCond(c) if c.false_body.is_empty() => {
+            let [Stmt::Set(set)] = c.true_body.as_slice() else {
+                return None;
+            };
+            (&set.target, &c.expr, &set.expr)
+        }
+        Stmt::Set(set) => {
+            let Expr::IfExpr(e) = &set.expr else {
+                return None;
+            };
+            if !matches!(&e.false_expr, Some(Expr::Var(v)) if v.id == name) {
+                return None;
+            }
+            (&set.target, &e.test_expr, &e.true_expr)
+        }
+        _ => return None,
+    };
+    let (owner, key) = field(value)?;
+    if owner != name || !matches!(target, Expr::Var(v) if v.id == name) {
+        return None;
+    }
+    let (left, right) = match test {
+        Expr::Test(t) if t.name == "defined" && t.args.is_empty() => {
+            return (field(&t.expr)? == (name, key)).then_some(key);
+        }
+        Expr::BinOp(b) if matches!(b.op, BinOpKind::In) => (&b.left, &b.right),
+        Expr::Compare(c) if c.ops.len() == 1 && matches!(c.ops[0].op, CompareOpKind::In) => {
+            (&c.expr, &c.ops[0].expr)
+        }
+        _ => return None,
+    };
+    (matches!(left, Expr::Const(k) if k.value.as_str() == Some(key))
+        && matches!(right, Expr::Var(v) if v.id == name))
+    .then_some(key)
+}
+
+fn join_key<'a, 's>(f: &'a ForLoop<'s>) -> Option<JoinKey<'a, 's>> {
+    let Expr::Var(v) = &f.target else { return None };
+    let name = v.id;
+    let [prefix @ .., Stmt::IfCond(c)] = f.body.as_slice() else {
+        return None;
+    };
+    if f.filter_expr.is_some() || f.recursive || !c.false_body.is_empty() || name == "loop" {
+        return None;
+    }
+    let wrapper = match prefix {
+        [] => None,
+        [stmt] => Some(projection(stmt, name)?),
+        _ => return None,
+    };
     let (l, r) = eq(&c.expr)?;
     for (a, b) in [(l, r), (r, l)] {
         let (var, key) = field(a)?;
         let (other, _) = field(b)?;
         if var == name && other != name && other != "loop" {
-            return Some((key, b));
+            return Some(JoinKey {
+                wrapper,
+                key,
+                needle: b,
+            });
         }
     }
     None

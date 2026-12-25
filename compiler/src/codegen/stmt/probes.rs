@@ -148,24 +148,34 @@ impl<'t, 's> Compiler<'t, 's> {
             projection.maybe_unbound.remove(row);
             body = rest;
         }
+        let mut keep_first = false;
         if let [prefix @ .., last] = body
             && let Some(owner) = counter_owner(last)
         {
             if owner == "loop" || locals.contains(owner) || !reaches_tail(prefix) {
                 return None;
             }
+            keep_first = true;
             body = prefix;
         }
 
         // A residual branch can contain arbitrary work. Preserve every row
         // that takes it, merging them with matching indices in source order.
         let mut residual = String::new();
+        let mut predicate = None;
         if let [Stmt::IfCond(c)] = body
             && !c.false_body.is_empty()
         {
             if (range && source.is_none())
                 || var(self.pure_macro_arg(&c.expr, &projection)?)? != row
             {
+                return None;
+            }
+            let Expr::Call(call) = &c.expr else {
+                return None;
+            };
+            predicate = Some(var(&call.expr)?);
+            if locals.contains(predicate?) {
                 return None;
             }
             let expr = self.expr(&c.expr, &projection);
@@ -196,7 +206,13 @@ impl<'t, 's> Compiler<'t, 's> {
         if locals.contains(name) {
             return None;
         }
-        let arg = self.pure_macro_arg(key, &projection)?;
+        let arg = match key {
+            Expr::GetAttr(a) => &a.expr,
+            Expr::GetItem(a) if matches!(&a.subscript_expr, Expr::Const(k) if k.value.as_str().is_some()) => {
+                &a.expr
+            }
+            _ => self.pure_macro_arg(key, &projection)?,
+        };
         if range && source.is_none() {
             source = Some(indexed(arg, target)?);
         } else if var(arg)? != row {
@@ -230,10 +246,22 @@ impl<'t, 's> Compiler<'t, 's> {
         } else {
             (format!("seq{id}.clone()"), format!("(0,seq{id}.len()?)"))
         };
+        // The key and optional predicate were both checked for purity and
+        // take only the immutable row. Reuse projections across helper calls,
+        // output scans and suffix searches for the same array.
+        let site = if let Expr::Call(call) = key {
+            let name = var(&call.expr)?;
+            if locals.contains(name) {
+                return None;
+            }
+            *self.projection_sites.entry((name, predicate)).or_insert(id)
+        } else {
+            id
+        };
         let key = self.expr(key, &projection);
         let needle = self.read(name, outer);
         Some(format!(
-            "{{let input={array};let (lo,hi)={bounds};at.probe({id},&input,lo,hi,&({needle}),|absolute|{{let record=input.at(absolute)?;{residual} Some({key})}})?}}"
+            "{{let input={array};let (lo,hi)={bounds};at.probe({site},&input,lo..hi,&({needle}),{keep_first},|absolute|{{let record=input.at(absolute)?;{residual} Some({key})}})?}}"
         ))
     }
 }

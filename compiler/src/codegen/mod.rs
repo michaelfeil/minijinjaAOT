@@ -150,6 +150,8 @@ struct Compiler<'t, 's> {
     report: Report,
     next: usize,
     macro_calls: usize,
+    // Identical pure key and residual macros share one immutable array index.
+    projection_sites: BTreeMap<(&'s str, Option<&'s str>), usize>,
     ambiguous: bool,
 }
 

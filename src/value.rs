@@ -68,6 +68,9 @@ impl<'a> V<'a> {
         Self::Text(v)
     }
     pub fn owned(v: String) -> Self {
+        if v.is_empty() {
+            return Self::Text("");
+        }
         Self::Owned(v.into())
     }
     pub(crate) fn import_string(v: &minijinja::Value) -> Option<Self> {

@@ -233,6 +233,21 @@ impl<'t, 's> Compiler<'t, 's> {
             self.report.string_shortcuts += 1;
             setup +=
                 "if args[0].is_string() && !args[0].is_safe(){return Some(args[0].clone());}\n";
+        } else if let Some(fields) = projected_fields(m) {
+            self.report.string_shortcuts += 1;
+            // Only literal reads on the already bound argument can repeat.
+            // Stop even on a non-string hit: the original body must format
+            // that value or strip its safety flag, never try a later field.
+            setup += &format!(
+                r#"let mut selected=V::text("");
+                for (line,key) in {fields:?} {{
+                    at.set(line);
+                    let value=args[0].attr(key)?;
+                    if value.truth()? {{selected=value;break;}}
+                }}
+                if selected.is_string() && !selected.is_safe() {{return Some(selected);}}
+                "#
+            );
         }
         let mut names = BTreeSet::new();
         assigned(&m.body, &mut names);
@@ -383,6 +398,31 @@ fn identity(m: &Macro) -> bool {
             .iter()
             .skip(1)
             .any(|a| matches!(a,Expr::Var(v) if v.id==first.id))
+}
+
+// Match the entire if/elif chain, including the absence of an else,
+// whitespace or any other work. Literal string indexing uses V::attr too.
+fn projected_fields<'a>(m: &'a Macro<'_>) -> Option<Vec<(u16, &'a str)>> {
+    let [Expr::Var(param)] = m.args.as_slice() else {
+        return None;
+    };
+    let mut body = m.body.as_slice();
+    let mut fields = Vec::new();
+    while let [Stmt::IfCond(cond)] = body {
+        let [Stmt::EmitExpr(out)] = cond.true_body.as_slice() else {
+            return None;
+        };
+        let (owner, key) = field(&cond.expr)?;
+        if owner != param.id
+            || field(&out.expr)? != (owner, key)
+            || std::mem::discriminant(&out.expr) != std::mem::discriminant(&cond.expr)
+        {
+            return None;
+        }
+        fields.push((cond.span().start_line, key));
+        body = &cond.false_body;
+    }
+    (body.is_empty() && !fields.is_empty()).then_some(fields)
 }
 
 fn field<'a, 's>(e: &'a Expr<'s>) -> Option<(&'s str, &'a str)> {

@@ -95,6 +95,19 @@ let today = t.render_direct(&minijinja_aot::serde_json::json!({}))?;
 
 The clock is read when each expression executes. The standalone formatter uses Chrono's local timezone and format directives, returns a safe string and reports invalid directives through MiniJinja. An audit or fallback can read a different time, especially around midnight. Use a fixed clock for repeatable comparisons. Neither the feature nor the callback is required for templates that do not use dates.
 
+## Indexed equality scans
+
+The compiler recognizes repeated lookups from the parsed template. No template name or source digest is needed. For example, the inner loop below visits matching rows in original order, including duplicates. The original loop indices and neighboring items remain available to the body.
+
+```jinja
+{% macro key(x) %}{% if x.alias %}{{ x.alias }}{% else %}{{ x.id }}{% endif %}{% endmacro %}
+{% for wanted in requests %}{% for row in records %}{% if key(row) == wanted %}{{ row.text }}{% endif %}{% endfor %}{% endfor %}
+```
+
+The structural report counts these in `indexed_joins`. Supported shapes include field comparisons, optional field unwrapping, single-argument key macros, and forward unit-stride array ranges. A render can reuse an index across repeated macro calls or shrinking suffixes of the same immutable JSON array. Where a separate branch must run, its rows remain in the scan. The running time includes those rows and all matching pairs. Large accumulated string lists build a membership index on demand.
+
+Optimization requires a provably local key expression and stable probe. Mutable captures, observable work on nonmatches and unsupported control flow keep ordinary iteration. Native guards reject incompatible input shapes. See [scan tests](tests/probes.rs) and [projection tests](tests/projected_join.rs) for examples and counterexamples.
+
 ## Runtime loading for model servers
 
 Start with `RuntimeCompiler::prepare` when you discover a chat template in model configuration. The application binary already contains the parser, renderer and VM. **No Cargo, rustc, subprocess, dynamic library or writable directory is needed for this path.** Load each template once, then share the immutable handle across requests.

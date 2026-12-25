@@ -1,24 +1,77 @@
 //! Per-render indices for repeated equality tests on immutable JSON rows.
 use crate::rt::{Trace, V};
-use std::collections::HashMap;
+use std::{collections::HashMap, ops::Range};
+
+// Most keys are unique. Allocate a list of positions only on a duplicate.
+enum Bucket {
+    One(usize),
+    Many(Vec<usize>),
+}
+
+impl Bucket {
+    fn push(&mut self, i: usize) {
+        match self {
+            Self::One(first) => *self = Self::Many(vec![*first, i]),
+            Self::Many(v) => v.push(i),
+        }
+    }
+
+    fn positions(&self) -> &[usize] {
+        match self {
+            Self::One(i) => std::slice::from_ref(i),
+            Self::Many(v) => v,
+        }
+    }
+}
 
 pub(crate) struct Index {
     source: usize,
     lo: usize,
     end: usize,
-    keys: HashMap<String, Vec<usize>>,
+    keys: HashMap<String, Bucket>,
     residual: Vec<usize>,
 }
 
+// Never hold a cache borrow while the generated loop body runs.
+#[derive(Default)]
+pub struct Candidates {
+    keep_first: bool,
+    single: Option<usize>,
+    many: std::vec::IntoIter<usize>,
+}
+
+impl Iterator for Candidates {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<usize> {
+        if std::mem::take(&mut self.keep_first) {
+            return Some(0);
+        }
+        self.single.take().or_else(|| self.many.next())
+    }
+}
+
 impl Index {
-    fn candidates(&self, lo: usize, needle: &str) -> Vec<usize> {
-        // Even a nonmatching first row can trigger a loop break. Visit it
-        // exactly once and merge both sorted lists strictly after that row.
-        let hits = self.keys.get(needle).map(Vec::as_slice).unwrap_or_default();
-        let hits = &hits[hits.partition_point(|&i| i <= lo)..];
-        let rest = &self.residual[self.residual.partition_point(|&i| i <= lo)..];
-        let mut result = Vec::with_capacity(1 + hits.len() + rest.len());
-        result.push(0);
+    fn candidates(&self, lo: usize, needle: &str, keep_first: bool) -> Candidates {
+        // A nonmatching first row can trigger a loop break. When requested,
+        // yield it separately and exclude it from both ordered lists.
+        let start = lo + usize::from(keep_first);
+        let hits = self
+            .keys
+            .get(needle)
+            .map(Bucket::positions)
+            .unwrap_or_default();
+        let hits = &hits[hits.partition_point(|&i| i < start)..];
+        let rest = &self.residual[self.residual.partition_point(|&i| i < start)..];
+        let count = hits.len() + rest.len();
+        if count <= 1 {
+            return Candidates {
+                keep_first,
+                single: hits.first().or(rest.first()).map(|&i| i - lo),
+                ..Default::default()
+            };
+        }
+        let mut result = Vec::with_capacity(count);
         let mut rest = rest.iter().copied().peekable();
         for &hit in hits {
             while let Some(i) = rest.next_if(|&i| i < hit) {
@@ -27,7 +80,11 @@ impl Index {
             result.push(hit - lo);
         }
         result.extend(rest.map(|i| i - lo));
-        result
+        Candidates {
+            keep_first,
+            single: None,
+            many: result.into_iter(),
+        }
     }
 }
 
@@ -36,26 +93,28 @@ impl Trace<'_> {
     /// projection admits that row for every key. The generated loop rechecks
     /// its predicate at the returned positions, which are relative to `lo`.
     ///
+    /// With `keep_first`, include position zero even if it is not a match.
     /// Each site must use a fixed, pure projection of the source rows.
     pub fn probe<'a>(
         &self,
         site: usize,
         source: &V<'a>,
-        lo: usize,
-        end: usize,
+        range: Range<usize>,
         needle: &V<'a>,
+        keep_first: bool,
         mut project: impl FnMut(usize) -> Option<V<'a>>,
-    ) -> Option<Vec<usize>> {
+    ) -> Option<Candidates> {
         let V::Json(source) = *source else {
             return None;
         };
         let rows = source.as_array()?;
         let needle = needle.as_str()?;
+        let Range { start: lo, end } = range;
         if end > rows.len() {
             return None;
         }
         if lo >= end {
-            return Some(Vec::new());
+            return Some(Candidates::default());
         }
         // The input JSON outlives this render. The address identifies the
         // borrowed array here and is never dereferenced or retained afterward.
@@ -67,7 +126,7 @@ impl Trace<'_> {
                 && index.lo <= lo
                 && index.end == end
             {
-                return Some(index.candidates(lo, needle));
+                return Some(index.candidates(lo, needle, keep_first));
             }
             cache.remove(&site);
         }
@@ -78,7 +137,7 @@ impl Trace<'_> {
             source,
             lo,
             end,
-            keys: HashMap::new(),
+            keys: HashMap::with_capacity(end - lo),
             residual: Vec::new(),
         };
         for i in lo..end {
@@ -89,11 +148,11 @@ impl Trace<'_> {
                 index
                     .keys
                     .entry(key.as_str()?.to_owned())
-                    .or_default()
-                    .push(i);
+                    .and_modify(|bucket| bucket.push(i))
+                    .or_insert(Bucket::One(i));
             }
         }
-        let candidates = index.candidates(lo, needle);
+        let candidates = index.candidates(lo, needle, keep_first);
         self.probes.try_borrow_mut().ok()?.insert(site, index);
         Some(candidates)
     }
@@ -121,8 +180,8 @@ mod tests {
         let data = json!(["skip", "a", null, "b", "a", null, "a"]);
         let rows = V::json(&data);
         let mut projected = Vec::new();
-        let mut probe = |lo, key| {
-            at.probe(0, &rows, lo, 7, &V::text(key), |i| {
+        let mut probe = |lo, key, keep| {
+            at.probe(0, &rows, lo..7, &V::text(key), keep, |i| {
                 projected.push(i);
                 Some(if data[i].is_null() {
                     V::undefined()
@@ -130,13 +189,42 @@ mod tests {
                     V::json(&data[i])
                 })
             })
+            .unwrap()
+            .collect::<Vec<_>>()
         };
-        assert_eq!(probe(1, "a"), Some(vec![0, 1, 3, 4, 5]));
-        assert_eq!(probe(1, "absent"), Some(vec![0, 1, 4]));
-        assert_eq!(probe(2, "b"), Some(vec![0, 1, 3]));
-        assert_eq!(probe(3, "a"), Some(vec![0, 1, 2, 3]));
-        assert_eq!(probe(6, "b"), Some(vec![0]));
+        assert_eq!(probe(1, "a", true), [0, 1, 3, 4, 5]);
+        assert_eq!(probe(1, "a", false), [0, 1, 3, 4, 5]);
+        assert_eq!(probe(1, "absent", true), [0, 1, 4]);
+        assert_eq!(probe(1, "absent", false), [1, 4]);
+        assert_eq!(probe(2, "b", true), [0, 1, 3]);
+        assert_eq!(probe(2, "b", false), [0, 1, 3]);
+        assert_eq!(probe(3, "a", true), [0, 1, 2, 3]);
+        assert_eq!(probe(3, "a", false), [1, 2, 3]);
+        assert_eq!(probe(5, "absent", false), [0]);
+        assert_eq!(probe(6, "b", true), [0]);
+        assert!(probe(6, "b", false).is_empty());
         assert_eq!(projected, [1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn singleton_and_missing_keys_need_no_position_buffers() {
+        let at = trace();
+        let data = json!(["a", "b"]);
+        let rows = V::json(&data);
+        for (key, keep, expected) in [
+            ("a", true, vec![0]),
+            ("b", true, vec![0, 1]),
+            ("b", false, vec![1]),
+            ("c", true, vec![0]),
+            ("c", false, vec![]),
+        ] {
+            let result = at
+                .probe(0, &rows, 0..2, &V::text(key), keep, |i| rows.at(i))
+                .unwrap();
+            assert!(result.many.as_slice().is_empty());
+            assert!(result.eq(expected));
+        }
+        assert!(matches!(at.probes.borrow()[&0].keys["b"], Bucket::One(1)));
     }
 
     #[test]
@@ -146,17 +234,19 @@ mod tests {
         let b = json!(["a", "b", "a", "b"]);
         let scan = |data: &Json, lo, end| {
             let rows = V::json(data);
-            at.probe(0, &rows, lo, end, &V::text("a"), |i| rows.at(i))
+            at.probe(0, &rows, lo..end, &V::text("a"), true, |i| rows.at(i))
+                .unwrap()
+                .collect::<Vec<_>>()
         };
-        assert_eq!(scan(&a, 2, 4), Some(vec![0, 1]));
-        assert_eq!(scan(&a, 0, 4), Some(vec![0, 1, 3]));
-        assert_eq!(scan(&a, 0, 3), Some(vec![0, 1]));
-        assert_eq!(scan(&b, 0, 3), Some(vec![0, 2]));
-        let nested = at.probe(1, &V::json(&b), 0, 3, &V::text("a"), |i| {
-            assert_eq!(scan(&b, 0, 3), Some(vec![0, 2]));
+        assert_eq!(scan(&a, 2, 4), [0, 1]);
+        assert_eq!(scan(&a, 0, 4), [0, 1, 3]);
+        assert_eq!(scan(&a, 0, 3), [0, 1]);
+        assert_eq!(scan(&b, 0, 3), [0, 2]);
+        let nested = at.probe(1, &V::json(&b), 0..3, &V::text("a"), true, |i| {
+            assert_eq!(scan(&b, 0, 3), [0, 2]);
             Some(if i == 1 { V::text("a") } else { V::text("b") })
         });
-        assert_eq!(nested, Some(vec![0, 1]));
+        assert!(nested.unwrap().eq([0, 1]));
     }
 
     #[test]
@@ -166,22 +256,27 @@ mod tests {
         let rows = V::json(&data);
         let key = V::text("a");
         for lo in [1, 2] {
-            assert_eq!(
-                at.probe(0, &rows, lo, 1, &key, |_| unreachable!()),
-                Some(vec![])
-            );
+            let result = at.probe(0, &rows, lo..1, &key, true, |_| unreachable!());
+            assert_eq!(result.unwrap().next(), None);
         }
-        assert_eq!(at.probe(0, &rows, 0, 3, &key, |_| unreachable!()), None);
-        assert_eq!(
-            at.probe(0, &rows, 0, 2, &V::none(), |_| unreachable!()),
-            None
+        assert!(
+            at.probe(0, &rows, 0..3, &key, true, |_| unreachable!())
+                .is_none()
         );
-        assert_eq!(at.probe(0, &key, 0, 2, &key, |_| unreachable!()), None);
-        assert_eq!(at.probe(0, &rows, 0, 2, &key, |i| rows.at(i)), None);
-        assert_eq!(at.probe(0, &rows, 0, 2, &key, |_| None), None);
-        assert_eq!(
-            at.probe(0, &rows, 0, 2, &key, |_| Some(key.clone())),
-            Some(vec![0, 1])
+        assert!(
+            at.probe(0, &rows, 0..2, &V::none(), true, |_| unreachable!())
+                .is_none()
         );
+        assert!(
+            at.probe(0, &key, 0..2, &key, false, |_| unreachable!())
+                .is_none()
+        );
+        assert!(
+            at.probe(0, &rows, 0..2, &key, false, |i| rows.at(i))
+                .is_none()
+        );
+        assert!(at.probe(0, &rows, 0..2, &key, false, |_| None).is_none());
+        let retried = at.probe(0, &rows, 0..2, &key, false, |_| Some(key.clone()));
+        assert!(retried.unwrap().eq([0, 1]));
     }
 }

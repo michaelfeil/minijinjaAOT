@@ -51,6 +51,7 @@ fn side_effects_and_variable_keys_keep_the_original_scan() {
         "{% macro key(x) %}{{x.k}}{% endmacro %}{% for q in queries %}{% for x in rows %}{% if key(x)==q %}Y{% else %}N{% endif %}{% endfor %}{% endfor %}",
         "{% macro key(x) %}{{x.k}}{% endmacro %}{% for q in queries %}{% for x in rows %}{% if key(x)==q %}Y{% endif %}only after{% endfor %}{% endfor %}",
         "{% macro key(x) %}{{x.k}}{% endmacro %}{% for q in queries %}{% for i in range(ns.data|length) %}{% if key(ns.data[i])==q %}{% set ns.data=[] %}{% endif %}{% endfor %}{% endfor %}",
+        "{% macro key(x) %}{{x.k}}{% endmacro %}{% set alias=ns %}{% for q in queries %}{% for i in range(ns.data|length) %}{% if key(ns.data[i])==q %}{% set alias.data=[] %}{% endif %}{% endfor %}{% endfor %}",
     ] {
         assert_eq!(
             compile(source, Options::default())
@@ -60,4 +61,24 @@ fn side_effects_and_variable_keys_keep_the_original_scan() {
             0
         );
     }
+}
+
+#[test]
+fn scalar_queries_work_with_dot_and_bracket_keys() {
+    macro_rules! exercise {
+        ($src:literal) => {{
+            assert_eq!(compile($src, Options::default()).unwrap().report.indexed_joins, 1);
+            let t = template!($src);
+            let ctx = json!({"things":[{"k":"b"},{"k":"b"},{"k":"a"}],"labels":["a","b","a"]});
+            let expected = t.render_vm(&ctx).unwrap();
+            assert_eq!(expected,"3123");
+            assert_eq!(t.native_checked(&ctx).unwrap(),expected);
+        }};
+    }
+    exercise!(
+        "{% for label in labels %}{% for x in things %}{% if x.k == label %}{{loop.index}}{% endif %}{% endfor %}{% endfor %}"
+    );
+    exercise!(
+        "{% for query in labels %}{% for index in range(things|length) %}{% if query == things[index]['k'] %}{{loop.index}}{% endif %}{% endfor %}{% endfor %}"
+    );
 }

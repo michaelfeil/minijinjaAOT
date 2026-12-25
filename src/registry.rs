@@ -125,6 +125,7 @@ impl Registry {
         }
         let root = reflect(source, options)?;
         let mut env = options.owned_environment(source)?;
+        #[cfg(feature = "debug")]
         env.set_debug(false);
         env.set_fuel(Some(self.limits.fuel));
         let mut metadata = BTreeMap::new();

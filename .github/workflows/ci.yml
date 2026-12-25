@@ -13,6 +13,7 @@ jobs:
       - run: rustup component add rustfmt clippy
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
+      - run: cargo test --locked -p minijinja-aot --no-default-features
       - run: cargo test --locked --workspace --all-features
       - run: cargo run --locked --release --example chat
       - run: cargo run --locked --release --bin mjaot -- run validation/templates/chat.j2 examples/chat.json --strict-native

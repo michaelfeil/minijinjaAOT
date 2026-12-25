@@ -52,6 +52,7 @@ fn dynamic_updates_preserve_order_and_base_snapshot() {
     compare(owned, &json!({"base":{},"key":"user","value":7}), true);
 }
 
+#[cfg(feature = "json")]
 #[test]
 fn repeated_filtered_item_updates_build_a_schema() {
     let t = template!(

@@ -20,6 +20,7 @@ fn check(t: &Template, expected: &str) {
     assert_eq!(t.try_native(&ctx).as_deref(), Some(expected));
 }
 
+#[cfg(feature = "json")]
 #[test]
 fn helpers_see_safe_strings_from_filters_and_other_helpers() {
     let t = template!(

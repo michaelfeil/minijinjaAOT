@@ -179,7 +179,10 @@ fn configured_catalog_entries_use_host_formatters_on_both_paths() {
 
     let plain = template!("{{ tools|tojson }}");
     let changed = plain.with_tojson(host_json);
+    #[cfg(feature = "json")]
     assert_ne!(plain.render(&ctx).unwrap(), changed.render(&ctx).unwrap());
+    #[cfg(not(feature = "json"))]
+    assert!(plain.render(&ctx).is_err());
     assert_eq!(
         changed.native_checked(&ctx).unwrap(),
         &expected["data=".len()..]

@@ -513,6 +513,7 @@ impl<'a> V<'a> {
                 self.write(&mut out)?;
                 Some(Self::owned(out))
             }
+            #[cfg(feature = "json")]
             ("tojson", [] | [_]) => {
                 // Use the reference serializer for its HTML-safe escaping,
                 // spacing, key order, float formatting and safety marker.
@@ -882,6 +883,7 @@ mod tests {
         assert!(V::int(i64::MAX).binary("+", &V::int(1)).is_none());
     }
 
+    #[cfg(feature = "json")]
     #[test]
     fn tojson_matches_vm_escaping_and_key_order() {
         let data = json!({"tools": [{"z": "<&>", "a": true, "args": [1.5, null, "🐍"]}]});

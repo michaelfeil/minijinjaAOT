@@ -81,6 +81,8 @@ A successful native render returns its bytes immediately. On a miss, guard, quar
 
 To audit against the host, run the host first and pass its successful output to `candidate.audit_against(&context, &output)`. Return the host result. An audit mismatch quarantines that instance for future direct calls too. [Catalog tests](validation/src/tests.rs) and [dispatch tests](tests/direct.rs) cover selection, fallback and quarantine.
 
+For an embedded host that supplies its own JSON filter, set `default-features = false` on the runtime dependency. This avoids turning on MiniJinja’s `json` and `debug` features in the host through Cargo feature unification. Bind the host’s `tojson` with `with_tojson`. The standalone runtime enables both features by default.
+
 ### Dates in GPT-OSS and other templates
 
 `Template::with_strftime_now` accepts a host function of type `fn(&str) -> Result<minijinja::Value, minijinja::Error>`. Both native and embedded VM renders use that callback. To use the machine's local time without a host, enable the optional Cargo feature `local-time` and call

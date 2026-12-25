@@ -88,3 +88,17 @@ fn shadowed_slot_deopts_only_on_a_read_before_initialization() {
     assert!(t.try_native(&ctx).is_none());
     assert_eq!(t.render(&ctx).unwrap(), t.render_vm(&ctx).unwrap());
 }
+
+#[test]
+fn implicit_macro_caller_cannot_resolve_to_a_context_field() {
+    let t = template!("{% macro f() %}{{ caller is defined }} {{ caller }}{% endmacro %}{{ f() }}");
+    let ctx = json!({"caller":"private"});
+    let direct = t.render_direct(&ctx).unwrap();
+    assert_eq!(direct.backend, Backend::Fallback);
+    assert_eq!(direct.output, "False ");
+    assert_eq!(direct.output, t.render_vm(&ctx).unwrap());
+    // Outside a macro this remains a normal context read.
+    let top = template!("{{ caller }}").render_direct(&ctx).unwrap();
+    assert_eq!(top.backend, Backend::Native);
+    assert_eq!(top.output, "private");
+}

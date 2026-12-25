@@ -33,7 +33,7 @@ fn generation_is_explicit_and_preserves_the_original_registry_identity() {
     assert!(registry.load_trusted(SOURCE, stock).is_err());
     let known = registry.load_trusted(SOURCE, text).unwrap();
     let dynamic = registry.load(SOURCE, text).unwrap();
-    assert_eq!(known.route(), Route::CheckedAot);
+    assert_eq!(known.route(), Route::DirectAot);
     assert_eq!(dynamic.route(), Route::BoundedVm);
     assert_eq!(dynamic.reflection(), known.reflection());
     assert_eq!(dynamic.render(&ctx).unwrap().output, checked.output);

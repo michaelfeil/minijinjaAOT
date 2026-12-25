@@ -9,7 +9,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // In production this string can come from the trusted model configuration.
     let source = include_str!("../validation/templates/chat.j2");
     let known = registry.load_trusted(source, Options::default())?;
-    assert_eq!(known.route(), Route::CheckedAot);
+    assert_eq!(known.route(), Route::DirectAot);
     assert_eq!(known.reflection().macros["display"], ["value"]);
 
     // External source and inputs always use the VM with limits. A change to

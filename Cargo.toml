@@ -11,7 +11,11 @@ description = "Ahead-of-time compilation of MiniJinja templates into native Rust
 repository = "https://github.com/michaelfeil/minijinjaAOT"
 publish = false
 
+[features]
+local-time = ["dep:chrono"]
+
 [dependencies]
+chrono = { version = "0.4.46", optional = true, default-features = false, features = ["clock"] }
 minijinja-aot-compiler = { path = "compiler" }
 minijinja-aot-macros = { path = "macros" }
 minijinja = { version = "=3.1.0", features = ["unstable_machinery", "preserve_order", "loop_controls", "adjacent_loop_items", "fuel", "json", "urlencode", "serde"] }

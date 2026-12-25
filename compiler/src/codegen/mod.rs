@@ -67,15 +67,7 @@ pub fn compile(source: &str, options: Options) -> Result<Artifact, Error> {
         c.globals.insert(name, format!("g[{i}]"));
     }
     let mut macros = Vec::new();
-    for stmt in &tree.children {
-        if let Stmt::Macro(m) = stmt {
-            let id = macros.len();
-            macros.push(&**m);
-            if c.macros.insert(m.name, (id, m)).is_some() || c.globals.contains_key(m.name) {
-                c.ambiguous = true;
-            }
-        }
-    }
+    c.root_macros(&tree.children, &mut macros);
     let count = macros.len();
     c.report.macros = count;
     let mut fns = String::new();
@@ -195,6 +187,32 @@ fn assigned<'s>(body: &[Stmt<'s>], names: &mut BTreeSet<&'s str>) {
     }
 }
 impl<'t, 's> Compiler<'t, 's> {
+    // An if does not create a MiniJinja frame. Macros in either arm share
+    // the same module slots and closure as direct root declarations. Collect
+    // their functions here, but bind each one only at its statement at runtime.
+    // Do not descend into loops, captures, with blocks or other macros.
+    fn root_macros(&mut self, body: &'t [Stmt<'s>], out: &mut Vec<&'t Macro<'s>>) {
+        for stmt in body {
+            match stmt {
+                Stmt::IfCond(cond) => {
+                    self.root_macros(&cond.true_body, out);
+                    self.root_macros(&cond.false_body, out);
+                }
+                Stmt::Macro(m) => {
+                    let id = out.len();
+                    out.push(m);
+                    if self.macros.insert(m.name, (id, m)).is_some()
+                        || self.globals.contains_key(m.name)
+                        || matches!(m.name, "loop" | "caller")
+                    {
+                        self.ambiguous = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn id(&mut self) -> usize {
         self.next += 1;
         self.next
@@ -209,6 +227,11 @@ impl<'t, 's> Compiler<'t, 's> {
                 return format!("{slot}.clone()?");
             }
             return format!("{slot}.clone()");
+        }
+        // The VM binds an implicit caller inside macros, even when a
+        // context value of the same name exists. Explicit locals win above.
+        if s.in_macro && name == "caller" {
+            return self.guard("implicit macro caller");
         }
         if self.macros.contains_key(name)
             || builtin(name)

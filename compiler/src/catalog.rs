@@ -17,6 +17,8 @@ pub struct Catalog {
 /// The generated `templates()` returns a static slice of shared template
 /// references ordered by byte length, then lexicographically by source.
 /// `lookup(source, options)` returns a reference only on an exact match.
+/// `load_trusted` returns a reusable direct renderer on a match and an
+/// ordinary bounded VM on a miss. Use `lookup` to supply a host fallback.
 /// A syntax error in any input fails compilation of the whole catalog.
 pub fn compile_catalog<'a>(
     sources: impl IntoIterator<Item = &'a str>,
@@ -50,6 +52,18 @@ pub fn templates() -> &'static [&'static ::minijinja_aot::Template] {{
     static TABLE: ::std::sync::LazyLock<[&::minijinja_aot::Template; {count}]> =
         ::std::sync::LazyLock::new(|| [{entries}]);
     &TABLE[..]
+}}
+
+/// Resolve a trusted source at startup. No reference pass on native hits.
+#[allow(dead_code)]
+pub fn load_trusted(source: &str, options: ::minijinja_aot::Options)
+    -> ::std::result::Result<::minijinja_aot::Loaded, ::minijinja_aot::minijinja::Error>
+{{
+    let mut registry = ::minijinja_aot::Registry::default();
+    if let Some(t) = lookup(source, options) {{
+        registry.register(t)?;
+    }}
+    registry.load_trusted(source, options)
 }}
 
 #[allow(dead_code)]

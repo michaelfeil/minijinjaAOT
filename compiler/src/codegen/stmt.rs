@@ -102,7 +102,7 @@ impl<'t, 's> Compiler<'t, 's> {
                 _ => {
                     let reason = match stmt {
                         Stmt::AutoEscape(_) => "autoescape block",
-                        Stmt::Macro(_) => "conditional or nested macro",
+                        Stmt::Macro(_) => "macro outside module scope",
                         Stmt::Include(_)
                         | Stmt::Import(_)
                         | Stmt::Extends(_)
@@ -211,7 +211,8 @@ impl<'t, 's> Compiler<'t, 's> {
         }
         if identity(m) {
             self.report.string_shortcuts += 1;
-            setup += "if args[0].is_string(){return Some(args[0].clone());}\n";
+            setup +=
+                "if args[0].is_string() && !args[0].is_safe(){return Some(args[0].clone());}\n";
         }
         let mut names = BTreeSet::new();
         assigned(&m.body, &mut names);

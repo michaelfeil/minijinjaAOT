@@ -1,8 +1,8 @@
 # minijinjaAOT
 
-Load MiniJinja templates at model startup without a Rust toolchain, or compile trusted templates into native Rust. Inspect templates without running them. For sources that arrive with a request, use the bounded MiniJinja VM.
+Compile trusted chat templates into Rust during the application build. At model load, match the exact template and settings once. A direct render runs generated code and invokes MiniJinja only when needed. Deployments need no compiler, worker process or writable code cache for this path.
 
-**Experimental.** Checked rendering returns MiniJinja's bytes or error on every request. When a native candidate is attached, checked rendering also runs it on successful renders and costs more than the VM alone. Native-only timings measure the optimization opportunity. They do not describe the default renderer.
+**Experimental.** Direct rendering skips fuel accounting and per-request comparison. A successful but incorrect native output can escape detection. Use the checked APIs when MiniJinja's exact bytes and errors are required on every request. Use the bounded VM for untrusted templates.
 
 This project targets MiniJinja 3.1.0 with text output, lenient undefined handling, ordered JSON and Python-compatible methods. The VM covers syntax outside the native subset. Python Jinja extensions, custom loaders and model-specific functions can require additional integration.
 
@@ -46,24 +46,52 @@ std::fs::write(out.join("catalog.rs"), catalog.rust)?;
 mod catalog {
     include!(concat!(env!("OUT_DIR"), "/catalog.rs"));
 }
-let candidate = catalog::lookup(source, options).map(|template| template.fork());
+let renderer = catalog::load_trusted(source, options)?;
+// For each request, with a serde_json::Value
+let result = renderer.render(&context)?;
 ```
 
-The generated module deduplicates identical sources, selects a small bucket by byte length, then compares every source byte and syntax flag. Same-length edits, different line endings, new templates and changed options miss safely. There is no model identifier or user-maintained hash list. Retain the selected handle with the model. The deployed binary needs neither template files for the compiled entries nor a Rust toolchain. A malformed build input fails the build. Only include sources you can compile and distribute.
+The generated module deduplicates identical sources, selects a small bucket by byte length, then compares every source byte and syntax flag. Same-length edits, different line endings, new templates and changed options miss safely. There is no model identifier or user-maintained hash list. Retain the selected handle with the model. A malformed build input fails the build. Only include sources you can compile and distribute.
 
-For an existing host renderer, keep its configured VM as the authority. Preserve the host's preparation, validation, fuel and error handling. Use `with_tojson` and `with_iterable` to attach its pure callbacks. They affect both the generated code and the embedded VM. A match on source alone cannot establish that the host's helpers, rewrites or runtime values have identical semantics.
+`catalog::load_trusted` selects `Route::DirectAot` on a match and the bounded VM on a miss. A direct hit executes native code first. Unsupported inputs discard any partial output and fall back to the template's embedded VM. A caught native panic also disables that candidate. Use `Template::render_direct` for the same behavior on a single precompiled handle.
+
+**Migration** — `Registry::load_trusted` now selects direct execution on hits. Switch to `Registry::load_checked` to retain the previous VM-first comparison. `Registry::load` remains VM-only. Registry input limits apply on all routes. Fuel and output limits apply only on the bounded VM route.
+
+### Use the application's own fallback
+
+Keep the existing host renderer and its preparation and validation logic. Use the original source for lookup, then configure the matched entry once. Only enable direct dispatch for trusted environments whose helpers, rewrites and input representation you have tested.
 
 ```rust
-// A JSON context is already available here. Never run a candidate on a VM error.
-let output = host.render(&context)?;
-if let Some(candidate) = &candidate {
-    let audit = candidate.audit_against(&context, &output);
-    // Record audit counters without logging request or output contents.
-}
-Ok(output)
+use minijinja_aot::render_or_else;
+
+// Once per model. The callbacks are supplied by the host.
+let candidate = catalog::lookup(source, options)
+    .map(|t| t.with_tojson(host_tojson)
+        .with_iterable(host_iterable)
+        .with_strftime_now(host_strftime_now))
+    .transpose()?;
+
+// Per request. Keep conversion to MiniJinja values inside this closure.
+let result = render_or_else(candidate.as_ref(), &context, || {
+    host.render(&context)
+})?;
 ```
 
-This comparison mode adds work. Keep it off a latency-sensitive path if the only available context would have to be converted back from MiniJinja values. A miss can simply call the host renderer, with no second environment or compiler. The [catalog tests](validation/src/tests.rs) exercise exact selection, isolation after a mismatch and an empty catalog.
+A successful native render returns its bytes immediately. On a miss, guard, quarantine or caught unwind, the closure runs once and preserves the host's errors and limits. Both paths can call a helper if a later operation triggers a fallback. Avoid side effects. If you already have MiniJinja values, measure the cost before converting them back to JSON.
+
+To audit against the host, run the host first and pass its successful output to `candidate.audit_against(&context, &output)`. Return the host result. An audit mismatch quarantines that instance for future direct calls too. [Catalog tests](validation/src/tests.rs) and [dispatch tests](tests/direct.rs) cover selection, fallback and quarantine.
+
+### Dates in GPT-OSS and other templates
+
+`Template::with_strftime_now` accepts a host function of type `fn(&str) -> Result<minijinja::Value, minijinja::Error>`. Both native and embedded VM renders use that callback. To use the machine's local time without a host, enable the optional Cargo feature `local-time` and call
+
+```rust
+let t = minijinja_aot::template!(r#"{{ strftime_now("%Y-%m-%d") }}"#)
+    .with_local_time()?;
+let today = t.render_direct(&minijinja_aot::serde_json::json!({}))?;
+```
+
+The clock is read when each expression executes. The standalone formatter uses Chrono's local timezone and format directives, returns a safe string and reports invalid directives through MiniJinja. An audit or fallback can read a different time, especially around midnight. Use a fixed clock for repeatable comparisons. Neither the feature nor the callback is required for templates that do not use dates.
 
 ## Runtime loading for model servers
 
@@ -117,7 +145,7 @@ cargo run --release --locked --example runtime_bench
 | --- | --- | --- |
 | Application build | `template!`, `template_file!`, `compile` | Generate Rust and embed reflection metadata. Deployed applications need no Cargo or template files. |
 | Model startup, source discovered at runtime | `RuntimeCompiler::prepare` | Analyze a restricted text plan and cache the bounded VM in memory. |
-| Model startup, prebuilt source | Generated `catalog::lookup` or `Registry::load_trusted` | Check exact source bytes and all syntax flags against registered templates. Catalog misses return `None`. Registry misses use the bounded VM. |
+| Model startup, prebuilt source | `catalog::load_trusted` or `Registry::load_trusted` | Run direct AOT on exact matches. Use the bounded VM on a miss. For custom callbacks use `catalog::lookup` and `render_or_else`. |
 | Model startup, new trusted source | `prepare_trusted_native`, `mjaot prepare`, `mjaot serve` | Build and cache a Rust executable locally. Reuse one process across JSON Lines requests. |
 | External or changing source | `Registry::load`, `Registry::load_bundle` | Parse, reflect and retain a VM template. Enforce input, output and fuel limits even for a registered source. |
 
@@ -149,7 +177,9 @@ let mut registry = Registry::default();
 registry.register(greeting)?;
 let source = "Hello {{ name|trim }}!";
 let known = registry.load_trusted(source, Options::default())?;
-assert_eq!(known.route(), Route::CheckedAot);
+assert_eq!(known.route(), Route::DirectAot);
+let checked = registry.load_checked(source, Options::default())?;
+assert_eq!(checked.route(), Route::CheckedAot);
 let external = registry.load(source, Options::default())?;
 assert_eq!(external.route(), Route::BoundedVm);
 assert_eq!(external.render_json(br#"{"name":"Ada"}"#)?.output, "Hello Ada!");
@@ -169,12 +199,13 @@ printf '%s\n' '{"messages":[],"generate":true}' '{"messages":[]}' |
 
 This is ahead-of-request compilation. Cargo builds in release mode offline, so install dependencies first with the workspace build above. Keep the checkout and toolchain available. The private cache under `target/mjaot` holds source and executable code. Set `MJAOT_CACHE_DIR` to choose another trusted directory. Cache slots use a hash internally and compare the generated source bytes under a lock. Applications do not need to maintain a list of hashes.
 
-### Checked rendering
+### Template methods
 
-The VM runs first. An error stops rendering before any generated code runs. On success, the candidate writes to a separate buffer. A guard discards that buffer for one request. A mismatch or caught native panic quarantines that renderer instance, so future checked renders skip the candidate. A concurrent check already in progress may still finish. No native prefix or differing output is returned by the checked APIs.
+In checked rendering the VM runs first. An error stops rendering before any generated code runs. On success, the candidate writes to a separate buffer. A guard discards that buffer for one request. A mismatch or caught native panic quarantines that renderer instance, so future checked renders skip the candidate. A concurrent check already in progress may still finish. No native prefix or differing output is returned by the checked APIs.
 
 | Method | Behavior |
 | --- | --- |
+| `render_direct` | Serve native bytes on a hit, with lazy VM fallback on a guard, quarantine or unwind |
 | `render` | Return the reference bytes or reference error |
 | `render_audited` | Also report match, guard line, first differing byte offset, panic or quarantine |
 | `render_traced` | `Backend::Native` means the candidate matched. Other successful renders report `Fallback`. |
@@ -216,7 +247,7 @@ The index is local to the outer loop. For N probes, M records and K matches over
 * Only compile trusted source. Use private build directories and trusted dependencies. Native execution and the reference pass of a checked render have no fuel or output limit. A subprocess alone does not isolate a malicious template.
 * For external inputs, prefer `Registry::load` plus `Loaded::render_json`. The defaults allow 1 MiB of template source, 16 MiB of JSON, 16 MiB of final output and 13 million units of VM fuel. Configure them with `Limits`. `load_bundle(source, options, &[("row", row_source)])` supports up to 128 named dependencies by default, charging names and sources against the aggregate byte limit. Templates can read all the data and dependencies in their own bundle. There is no filesystem loader.
 * These budgets leave parsing, intermediate allocations, recursion, CPU time and process failures outside their guarantees. Apply process isolation and external resource limits for adversarial workloads. A native unwind can still invoke the host panic hook. Aborts and exhaustion cannot be recovered by the comparison.
-* Keep helpers deterministic and side-effect free. Both paths may call them. Missing functions remain errors. Autoescaping blocks, inheritance, recursive loops, some numeric operations and unsupported value shapes can require the VM.
+* Keep helpers side-effect free and use deterministic values for audits. Both paths may call them. Missing functions remain errors. Autoescaping blocks, inheritance, recursive loops, some numeric operations and unsupported value shapes can require the VM.
 * Compare representative valid and invalid requests in your own environment. The corpus is evidence for specific templates and inputs. It cannot prove universal native parity.
 
 ## Measurements

@@ -197,3 +197,105 @@ fn configured_catalog_entries_use_host_formatters_on_both_paths() {
             .is_none()
     );
 }
+
+#[test]
+fn date_formatter_is_bound_per_instance_and_evaluated_at_render_time() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    let source = r#"{{ "Current date: " + strftime_now("%Y-%m-%d") + "\n\n" }}"#;
+    let base = template!(r#"{{ "Current date: " + strftime_now("%Y-%m-%d") + "\n\n" }}"#);
+    let t = base
+        .with_strftime_now(|format| {
+            assert_eq!(format, "%Y-%m-%d");
+            let day = 1 + CALLS.fetch_add(1, Relaxed);
+            Ok(Value::from_safe_string(format!("2026-01-{day:02}")))
+        })
+        .unwrap();
+    assert!(base.matches(source, Options::default()));
+    assert!(!t.matches(source, Options::default()));
+    assert!(base.render_direct(&json!({})).is_err());
+    assert_eq!(CALLS.load(Relaxed), 0);
+    for day in 1..=2 {
+        let got = t.render_direct(&json!({})).unwrap();
+        assert_eq!(got.backend, Backend::Native);
+        assert_eq!(got.output, format!("Current date: 2026-01-{day:02}\n\n"));
+        assert_eq!(CALLS.load(Relaxed), day);
+    }
+    assert!(t.with_strftime_now(|_| unreachable!()).is_err());
+    assert!(t.with_function("strftime_now", |_| unreachable!()).is_err());
+    assert!(
+        base.with_function("strftime_now", |_| unreachable!())
+            .unwrap()
+            .with_strftime_now(|_| unreachable!())
+            .is_err()
+    );
+}
+
+#[test]
+fn invalid_formats_shadowing_and_wrong_arity_preserve_reference_diagnostics() {
+    fn fixed(format: &str) -> Result<Value, Error> {
+        match format {
+            "%Y-%m-%d" => Ok(Value::from_safe_string("2032-02-29".into())),
+            _ => Err(Error::new(
+                ErrorKind::InvalidOperation,
+                "invalid strftime_now format",
+            )),
+        }
+    }
+    let base = template!("date\n{{ strftime_now(fmt) }}");
+    let t = base.with_strftime_now(fixed).unwrap().fork();
+    let valid = json!({"fmt":"%Y-%m-%d"});
+    let got = t.render_verified(&valid).unwrap();
+    assert_eq!(got.backend, Backend::Native);
+    assert_eq!(got.output, "date\n2032-02-29");
+    assert_eq!(t.render_with_fuel(&valid, 1000).unwrap(), got.output);
+    for (unbound, ctx) in [
+        (base, json!({"fmt":"%Q"})),
+        (base, json!({"fmt":"%Y-%m-%d", "strftime_now":false})),
+        (template!("{{ strftime_now() }}"), json!({})),
+        (template!("{{ strftime_now('%Y-%m-%d', 2) }}"), json!({})),
+    ] {
+        let t = unbound.with_strftime_now(fixed).unwrap();
+        assert!(t.try_native(&ctx).is_none());
+        let err = t.render_direct(&ctx).unwrap_err();
+        let vm = t.render_vm(&ctx).unwrap_err();
+        assert_eq!(
+            (err.kind(), err.line(), err.detail()),
+            (vm.kind(), vm.line(), vm.detail())
+        );
+    }
+}
+
+#[test]
+fn host_json_filter_receives_tuple_separators_intact() {
+    let t = template!("{{ tools|tojson(separators=(',', sep)) }}").with_tojson(|_, kwargs| {
+        let v: Value = kwargs.get("separators")?;
+        kwargs.assert_all_used()?;
+        assert!(v.is_tuple());
+        assert_eq!(v.get_item_by_index(0)?.as_str(), Some(","));
+        assert_eq!(v.get_item_by_index(1)?.as_str(), Some(":"));
+        Ok(Value::from("ok"))
+    });
+    let ctx = json!({"tools":[], "sep":":"});
+    assert_eq!(t.render_verified(&ctx).unwrap().backend, Backend::Native);
+    assert_eq!(t.render_direct(&ctx).unwrap().output, "ok");
+}
+
+#[test]
+#[cfg(feature = "local-time")]
+fn standalone_formatter_reads_the_local_date_and_rejects_invalid_directives() {
+    let t = template!("{{ strftime_now(fmt) }} {{ strftime_now('%%') is safe }}")
+        .with_local_time()
+        .unwrap();
+    let date = || chrono::Local::now().format("%Y-%m-%d True").to_string();
+    let before = date();
+    let got = t.render_direct(&json!({"fmt":"%Y-%m-%d"})).unwrap();
+    assert_eq!(got.backend, Backend::Native);
+    assert!(got.output == before || got.output == date());
+    let ctx = json!({"fmt":"%Q"});
+    assert!(t.try_native(&ctx).is_none());
+    let err = t.render_direct(&ctx).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidOperation);
+    assert_eq!(err.detail(), Some("invalid strftime_now format"));
+    assert!(!t.is_quarantined());
+}

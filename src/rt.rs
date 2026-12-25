@@ -8,6 +8,7 @@ pub struct Trace<'a> {
     pub(crate) helpers: &'a [(&'static str, crate::Helper)],
     pub(crate) tojson: Option<crate::JsonFilter>,
     pub(crate) iterable: Option<crate::IterableTest>,
+    pub(crate) strftime_now: Option<crate::StrftimeNow>,
 }
 impl Trace<'_> {
     #[inline]
@@ -20,7 +21,9 @@ impl Trace<'_> {
         if let Some(v) = ctx.get(key) {
             return Some(V::json(v));
         }
-        if self.helpers.iter().any(|(k, _)| *k == key) {
+        if (key == "strftime_now" && self.strftime_now.is_some())
+            || self.helpers.iter().any(|(k, _)| *k == key)
+        {
             return None;
         }
         Some(V::Undefined)
@@ -55,10 +58,17 @@ impl Trace<'_> {
             args.push((*name, arg.export(&mut budget, 64)?));
         }
         let text = filter(value, args.into_iter().collect()).ok()?;
-        Some(V::owned(text.as_str()?.to_owned()))
+        V::import_string(&text)
     }
 
     pub fn call<'a>(&self, name: &str, args: &[V<'a>]) -> Option<V<'a>> {
+        if name == "strftime_now"
+            && let Some(formatter) = self.strftime_now
+        {
+            let [format] = args else { return None };
+            let value = formatter(format.as_str()?).ok()?;
+            return V::import_string(&value);
+        }
         let (_, f) = self.helpers.iter().find(|(k, _)| *k == name)?;
         let mut budget = 100_000;
         let args = args

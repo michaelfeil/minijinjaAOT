@@ -39,6 +39,8 @@ pub struct Registry {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Route {
+    /// Exact match. Direct native execution with lazy VM fallback.
+    DirectAot,
     /// Exact match on source bytes and all syntax flags. VM checked on every render.
     CheckedAot,
     /// VM-only, with configured budgets. No native candidate is attempted.
@@ -51,7 +53,8 @@ pub struct Loaded {
     limits: Limits,
 }
 enum Engine {
-    Known(&'static Template),
+    Direct(&'static Template),
+    Checked(&'static Template),
     Dynamic(Box<Bundle>),
 }
 struct Bundle {
@@ -142,15 +145,30 @@ impl Registry {
         })
     }
 
-    /// Explicit opt-in for trusted applications. Only byte-identical,
-    /// registered sources use checked AOT. Every miss takes the bounded path.
-    /// Known templates do not have a fuel or output budget.
+    /// Select direct AOT for a byte-identical registered source and matching
+    /// options. Hits use [`Template::render_direct`] without VM comparison or
+    /// fuel. Misses always use the bounded VM.
     pub fn load_trusted(&self, source: &str, options: Options) -> Result<Loaded, Error> {
+        self.select(source, options, Engine::Direct)
+    }
+
+    /// Like [`Self::load_trusted`], but run the reference VM on every hit
+    /// and return its result. Both paths enforce the registry input limits.
+    pub fn load_checked(&self, source: &str, options: Options) -> Result<Loaded, Error> {
+        self.select(source, options, Engine::Checked)
+    }
+
+    fn select(
+        &self,
+        source: &str,
+        options: Options,
+        engine: fn(&'static Template) -> Engine,
+    ) -> Result<Loaded, Error> {
         self.check_size(source)?;
         if let Some(t) = self.find(source, options) {
             t.reflection()?;
             Ok(Loaded {
-                engine: Engine::Known(t),
+                engine: engine(t),
                 limits: self.limits,
             })
         } else {
@@ -191,13 +209,16 @@ impl Loaded {
 
     pub fn route(&self) -> Route {
         match self.engine {
-            Engine::Known(_) => Route::CheckedAot,
+            Engine::Direct(_) => Route::DirectAot,
+            Engine::Checked(_) => Route::CheckedAot,
             Engine::Dynamic(_) => Route::BoundedVm,
         }
     }
     pub fn reflection(&self) -> &Reflection {
         match &self.engine {
-            Engine::Known(t) => t.reflection.get().expect("loaded reflection"),
+            Engine::Direct(t) | Engine::Checked(t) => {
+                t.reflection.get().expect("loaded reflection")
+            }
             Engine::Dynamic(entry) => &entry.root,
         }
     }
@@ -205,7 +226,7 @@ impl Loaded {
     /// Inspect an explicitly supplied dependency without evaluating it.
     pub fn dependency_reflection(&self, name: &str) -> Option<&Reflection> {
         match &self.engine {
-            Engine::Known(_) => None,
+            Engine::Direct(_) | Engine::Checked(_) => None,
             Engine::Dynamic(entry) => entry.dependencies.get(name),
         }
     }
@@ -233,7 +254,8 @@ impl Loaded {
 
     fn render_inner(&self, context: &Json) -> Result<Rendered, Error> {
         match &self.engine {
-            Engine::Known(t) => t.render_traced(context),
+            Engine::Direct(t) => t.render_direct(context),
+            Engine::Checked(t) => t.render_traced(context),
             Engine::Dynamic(entry) => {
                 let mut sink = Budget {
                     remaining: self.limits.max_output_bytes,

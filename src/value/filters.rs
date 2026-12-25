@@ -14,6 +14,10 @@ impl<'a> V<'a> {
         let depth = depth.checked_sub(1)?;
         match self {
             V::Json(v) => Some(Value::from(Serde(*v))),
+            V::Pair(pair) => Some(Value::from((
+                pair[0].export(remaining, depth)?,
+                pair[1].export(remaining, depth)?,
+            ))),
             V::List(_) | V::View(_) | V::Accum(_) => {
                 let mut values = Vec::new();
                 for i in 0..self.len()? {
@@ -42,7 +46,7 @@ impl<'a> V<'a> {
             ValueKind::None => V::Null,
             ValueKind::Bool => V::Bool(v.is_true()),
             ValueKind::Number if v.is_integer() => V::Int(v.as_i64()?),
-            ValueKind::String => V::owned(v.as_str()?.to_owned()),
+            ValueKind::String => Self::import_string(v)?,
             ValueKind::Seq => {
                 let values = v
                     .try_iter()
@@ -92,6 +96,12 @@ impl<'a> V<'a> {
         if !matches!(
             name,
             "dictsort"
+                | "trim"
+                | "lower"
+                | "upper"
+                | "capitalize"
+                | "split"
+                | "last"
                 | "sort"
                 | "unique"
                 | "sum"

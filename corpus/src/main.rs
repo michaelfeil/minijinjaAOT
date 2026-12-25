@@ -37,9 +37,9 @@ fn fixture(case: &str, count: usize) -> Json {
     json!({"messages":messages,"add_generation_prompt":true,"bos_token":"<bos>","eos_token":"<eos>"})
 }
 
-fn fixed_clock(args: &[Value]) -> Result<Value, Error> {
-    match args {
-        [fmt] if fmt.as_str() == Some("%Y-%m-%d") => Ok(Value::from("2026-01-01")),
+fn fixed_clock(format: &str) -> Result<Value, Error> {
+    match format {
+        "%Y-%m-%d" => Ok(Value::from_safe_string("2026-01-01".into())),
         _ => Err(Error::new(
             ErrorKind::InvalidOperation,
             "unexpected date format in fixture",
@@ -96,7 +96,7 @@ fn main() {
         if !filter.split(',').any(|f| name.contains(f)) {
             continue;
         }
-        let t = template.with_function("strftime_now", fixed_clock).unwrap();
+        let t = template.with_strftime_now(fixed_clock).unwrap();
         for case in [
             "plain",
             "blocks",

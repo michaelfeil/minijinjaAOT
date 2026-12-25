@@ -117,6 +117,16 @@ impl<'t, 's> Compiler<'t, 's> {
                 for arg in &f.args {
                     match arg {
                         CallArg::Pos(e) => pos.push(self.expr(e, s)),
+                        // Preserve the tuple type seen by the host JSON filter.
+                        CallArg::Kwarg("separators", Expr::Tuple(pair))
+                            if f.name == "tojson" && pair.items.len() == 2 =>
+                        {
+                            let a = self.expr(&pair.items[0], s);
+                            let b = self.expr(&pair.items[1], s);
+                            kw.push(format!(
+                                r#"("separators",V::Pair(::std::rc::Rc::new([{a},{b}])))"#
+                            ));
+                        }
                         CallArg::Kwarg(k, e) => kw.push(format!("({k:?},{})", self.expr(e, s))),
                         _ => return self.guard("dynamic filter arguments"),
                     }
@@ -205,6 +215,9 @@ impl<'t, 's> Compiler<'t, 's> {
             return self.guard("dynamic callee");
         };
         let name = f.id;
+        if s.in_macro && name == "caller" {
+            return self.guard("implicit macro caller");
+        }
         if s.locals.contains_key(name) || self.globals.contains_key(name) {
             return self.guard("shadowed function");
         }
@@ -253,24 +266,37 @@ impl<'t, 's> Compiler<'t, 's> {
                 format!("rt::range(&[{args}])?")
             }
             "namespace" | "dict" => {
-                let mut fields = Vec::new();
-                let mut base = "None".to_owned();
-                for (idx, a) in c.args.iter().enumerate() {
-                    match a {
-                        CallArg::Pos(e) if idx == 0 && name == "dict" => {
-                            base = format!("Some({})", self.expr(e, s))
-                        }
-                        CallArg::Kwarg(key, e) => {
-                            fields.push(format!("({key:?},{})", self.expr(e, s)))
-                        }
-                        _ => return self.guard("mapping expansion"),
-                    }
-                }
-                let fields = fields.join(",");
-                if name == "namespace" {
-                    format!("V::namespace(vec![{fields}])")
+                // A lone **{key: value} cannot collide with another keyword.
+                // Keep evaluation in source order and preserve the outer
+                // guard for a context shadowing the built-in dict function.
+                if let ("dict", [CallArg::Pos(base), CallArg::KwargSplat(Expr::Map(m))]) =
+                    (name, c.args.as_slice())
+                    && let ([key], [value]) = (m.keys.as_slice(), m.values.as_slice())
+                {
+                    let base = self.expr(base, s);
+                    let key = self.expr(key, s);
+                    let value = self.expr(value, s);
+                    format!("V::dict_insert({base},{key},{value})?")
                 } else {
-                    format!("V::dict({base},vec![{fields}])?")
+                    let mut fields = Vec::new();
+                    let mut base = "None".to_owned();
+                    for (idx, a) in c.args.iter().enumerate() {
+                        match a {
+                            CallArg::Pos(e) if idx == 0 && name == "dict" => {
+                                base = format!("Some({})", self.expr(e, s))
+                            }
+                            CallArg::Kwarg(key, e) => {
+                                fields.push(format!("({key:?},{})", self.expr(e, s)))
+                            }
+                            _ => return self.guard("mapping expansion"),
+                        }
+                    }
+                    let fields = fields.join(",");
+                    if name == "namespace" {
+                        format!("V::namespace(vec![{fields}])")
+                    } else {
+                        format!("V::dict({base},vec![{fields}])?")
+                    }
                 }
             }
             _ => {

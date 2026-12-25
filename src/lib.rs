@@ -3,6 +3,8 @@
 //! Use [`compile`] in a build script, include the returned [`Artifact::rust`]
 //! in a module, and call its `template().render(&context)`. Checked renders use
 //! the reference engine first and never serve a differing native result.
+//! Use [`render_or_else`] to dispatch directly to a trusted catalog entry
+//! and evaluate a host renderer only on a miss, guard or failure.
 //! Only run generated code for trusted templates and pure helpers.
 #![forbid(unsafe_code)]
 
@@ -36,6 +38,8 @@ pub type Helper = fn(&[Value]) -> Result<Value, Error>;
 pub type JsonFilter = fn(Value, minijinja::value::Kwargs) -> Result<Value, Error>;
 /// A host's pure implementation of the Jinja `iterable` test.
 pub type IterableTest = fn(&Value) -> bool;
+/// The host's `strftime_now` callback. Use a fixed clock for repeatable audits.
+pub type StrftimeNow = fn(&str) -> Result<Value, Error>;
 type Native = fn(&Json, &rt::Trace<'_>) -> Option<String>;
 
 /// Outcome of comparing generated code against MiniJinja. No input bytes
@@ -69,7 +73,7 @@ impl Audited {
     }
 }
 
-/// Native means the candidate matched the complete reference result.
+/// Native denotes a successful compiled render. Only checked APIs also run the VM.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Backend {
     Native,
@@ -82,6 +86,37 @@ pub struct Rendered {
     pub output: String,
 }
 
+/// Run trusted generated code first. Supply a catalog lookup result or a
+/// configured template chosen at model load. A success skips the reference
+/// engine, fuel accounting and output comparison. This can expose compiler
+/// bugs. Use [`Template::render_audited`] for per-request verification.
+///
+/// On a catalog miss, native guard, quarantine or caught unwind, discard the
+/// entire candidate and invoke the host fallback once. The fallback controls
+/// its own limits and errors. Its work, including any context conversion,
+/// belongs *inside* the closure. Helpers must be pure because a guard can
+/// cause them to run again during fallback.
+#[inline]
+pub fn render_or_else<E>(
+    candidate: Option<&Template>,
+    context: &Json,
+    fallback: impl FnOnce() -> Result<String, E>,
+) -> Result<Rendered, E> {
+    if let Some(t) = candidate
+        && let Ok(output) = t.attempt(context)
+        && !t.is_quarantined()
+    {
+        return Ok(Rendered {
+            backend: Backend::Native,
+            output,
+        });
+    }
+    fallback().map(|output| Rendered {
+        backend: Backend::Fallback,
+        output,
+    })
+}
+
 /// A statically generated entry point. Shared safely across rendering threads.
 /// A discrepancy disables native checks for this instance until rebuilt.
 pub struct Template {
@@ -92,6 +127,7 @@ pub struct Template {
     helpers: Vec<(&'static str, Helper)>,
     tojson: Option<JsonFilter>,
     iterable: Option<IterableTest>,
+    strftime_now: Option<StrftimeNow>,
     vm: OnceLock<Environment<'static>>,
     quarantined: AtomicBool,
     reflection: OnceLock<Reflection>,
@@ -108,6 +144,7 @@ impl Template {
             helpers: Vec::new(),
             tojson: None,
             iterable: None,
+            strftime_now: None,
             dependencies: Vec::new(),
             vm: OnceLock::new(),
             quarantined: AtomicBool::new(false),
@@ -139,6 +176,7 @@ impl Template {
             && self.dependencies.is_empty()
             && self.tojson.is_none()
             && self.iterable.is_none()
+            && self.strftime_now.is_none()
     }
 
     /// Use the host formatter in this isolated renderer. The callback
@@ -156,10 +194,51 @@ impl Template {
         renderer
     }
 
+    /// Bind the host clock without choosing a time zone or caching the date
+    /// at compile or model load time. Called for each executed expression.
+    /// A format error guards to the host. A retry or audit can read the clock
+    /// again, so freeze it when comparing time-sensitive output.
+    pub fn with_strftime_now(&self, formatter: StrftimeNow) -> Result<Self, Error> {
+        self.check_function("strftime_now")?;
+        let mut renderer = self.fork();
+        renderer.strftime_now = Some(formatter);
+        Ok(renderer)
+    }
+
+    /// Enable `strftime_now` with Chrono's local clock and format syntax.
+    /// Requires the `local-time` feature. Time is sampled on every call.
+    /// For reproducible comparisons, use [`Self::with_strftime_now`] with
+    /// a deterministic callback instead.
+    #[cfg(feature = "local-time")]
+    pub fn with_local_time(&self) -> Result<Self, Error> {
+        use std::fmt::Write;
+        self.with_strftime_now(|format| {
+            let mut result = String::new();
+            // The Display implementation can fail on malformed directives.
+            // Avoid format! / to_string, which panic on formatting errors.
+            write!(result, "{}", chrono::Local::now().format(format)).map_err(|err| {
+                Error::new(
+                    minijinja::ErrorKind::InvalidOperation,
+                    "invalid strftime_now format",
+                )
+                .with_source(err)
+            })?;
+            Ok(Value::from_safe_string(result))
+        })
+    }
+
     /// Return a separate renderer with an additional pure global function.
     /// Builtins cannot be replaced. Use one immutable configuration per model.
     pub fn with_function(&self, name: &'static str, function: Helper) -> Result<Self, Error> {
+        self.check_function(name)?;
+        let mut renderer = self.fork();
+        renderer.helpers.push((name, function));
+        Ok(renderer)
+    }
+
+    fn check_function(&self, name: &str) -> Result<(), Error> {
         if matches!(name, "range" | "dict" | "namespace" | "debug")
+            || (name == "strftime_now" && self.strftime_now.is_some())
             || self.helpers.iter().any(|(key, _)| *key == name)
         {
             return Err(Error::new(
@@ -167,9 +246,7 @@ impl Template {
                 "cannot replace a registered function",
             ));
         }
-        let mut renderer = self.fork();
-        renderer.helpers.push((name, function));
-        Ok(renderer)
+        Ok(())
     }
 
     /// Make a fresh per-environment instance with independent audit state.
@@ -179,6 +256,7 @@ impl Template {
         renderer.metadata = self.metadata;
         renderer.tojson = self.tojson;
         renderer.iterable = self.iterable;
+        renderer.strftime_now = self.strftime_now;
         renderer.helpers.clone_from(&self.helpers);
         renderer.dependencies.clone_from(&self.dependencies);
         renderer
@@ -206,6 +284,9 @@ impl Template {
         }
         if let Some(test) = self.iterable {
             env.add_test("iterable", test);
+        }
+        if let Some(formatter) = self.strftime_now {
+            env.add_function("strftime_now", formatter);
         }
         for &(name, source) in &self.dependencies {
             self.options.add_source(&mut env, name, source)?;
@@ -252,28 +333,41 @@ impl Template {
     /// reference renderer. Keep its original bytes and errors authoritative.
     /// Never run a candidate on a reference error, including fuel exhaustion.
     pub fn audit_against(&self, ctx: &Json, output: &str) -> Audit {
-        if self.is_quarantined() {
-            return Audit::Quarantined;
-        }
-        let result =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.native_checked(ctx)));
-        let audit = match result {
-            Ok(Ok(candidate)) if candidate == output => Audit::Matched,
-            Ok(Ok(candidate)) => {
-                let byte = candidate
-                    .bytes()
-                    .zip(output.bytes())
-                    .position(|(a, b)| a != b)
-                    .unwrap_or(output.len().min(candidate.len()));
-                Audit::Mismatch { byte }
-            }
-            Ok(Err(line)) => Audit::Guard { line },
-            Err(_) => Audit::Panicked,
+        let candidate = match self.attempt(ctx) {
+            Ok(candidate) => candidate,
+            Err(audit) => return audit,
         };
-        if matches!(audit, Audit::Mismatch { .. } | Audit::Panicked) {
-            self.quarantined.store(true, Ordering::Release);
+        if candidate == output {
+            return Audit::Matched;
         }
-        audit
+        self.quarantined.store(true, Ordering::Release);
+        let byte = candidate
+            .bytes()
+            .zip(output.bytes())
+            .position(|(a, b)| a != b)
+            .unwrap_or(output.len().min(candidate.len()));
+        Audit::Mismatch { byte }
+    }
+
+    fn attempt(&self, ctx: &Json) -> Result<String, Audit> {
+        if self.is_quarantined() {
+            return Err(Audit::Quarantined);
+        }
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.native_checked(ctx))) {
+            Ok(Ok(output)) => Ok(output),
+            Ok(Err(line)) => Err(Audit::Guard { line }),
+            Err(_) => {
+                self.quarantined.store(true, Ordering::Release);
+                Err(Audit::Panicked)
+            }
+        }
+    }
+
+    /// Render a trusted compiled template directly, with lazy MiniJinja
+    /// fallback. A native hit never initializes or runs the VM. There is
+    /// no fuel limit on this path. Use [`Self::render_with_fuel`] for that.
+    pub fn render_direct(&self, context: &Json) -> Result<Rendered, Error> {
+        render_or_else(Some(self), context, || self.render_vm(context))
     }
 
     /// Fail loudly on a discrepancy for tests and rollout gates.
@@ -303,6 +397,7 @@ impl Template {
             helpers: &self.helpers,
             tojson: self.tojson,
             iterable: self.iterable,
+            strftime_now: self.strftime_now,
         };
         (self.native)(context, &trace).ok_or_else(|| trace.line.get())
     }

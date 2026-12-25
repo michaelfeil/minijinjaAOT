@@ -29,6 +29,8 @@ pub enum V<'a> {
     Int(i64),
     Text(&'a str),
     Owned(Rc<str>),
+    // Visible to host functions even with autoescaping disabled.
+    Safe(Rc<str>),
     Json(&'a Json),
     List(Rc<[Self]>),
     Accum(Rc<Accumulator<'a>>),
@@ -55,6 +57,25 @@ impl<'a> V<'a> {
     }
     pub fn owned(v: String) -> Self {
         Self::Owned(v.into())
+    }
+    pub(crate) fn import_string(v: &minijinja::Value) -> Option<Self> {
+        if v.kind() != minijinja::value::ValueKind::String {
+            return None;
+        }
+        let text = Rc::from(v.as_str()?);
+        Some(if v.is_safe() {
+            Self::Safe(text)
+        } else {
+            Self::Owned(text)
+        })
+    }
+
+    fn concatenated(&self, rhs: &Self, text: String) -> Self {
+        if self.is_safe() && rhs.is_safe() {
+            Self::Safe(text.into())
+        } else {
+            Self::owned(text)
+        }
     }
     pub fn int(v: i64) -> Self {
         Self::Int(v)
@@ -85,6 +106,22 @@ impl<'a> V<'a> {
     }
 
     pub fn dict(base: Option<Self>, fields: Vec<(&'static str, Self)>) -> Option<Self> {
+        Self::dict_merge(base, fields.into_iter().map(|(k, v)| (Self::text(k), v)))
+    }
+
+    /// The single-key expansion in dict(base, **{key: value}). Leave
+    /// absent values and non-ordinary mappings to the reference engine.
+    pub fn dict_insert(base: Self, key: Self, value: Self) -> Option<Self> {
+        if !matches!(base, Self::Map(_) | Self::Json(Json::Object(_))) || value.is_undefined() {
+            return None;
+        }
+        Self::dict_merge(Some(base), [(key, value)])
+    }
+
+    fn dict_merge(
+        base: Option<Self>,
+        fields: impl IntoIterator<Item = (Self, Self)>,
+    ) -> Option<Self> {
         let mut entries: Vec<_> = match base {
             None | Some(Self::Null | Self::Undefined) => Vec::new(),
             Some(Self::Map(map)) => map.to_vec(),
@@ -102,10 +139,11 @@ impl<'a> V<'a> {
         };
         // Replacing an existing entry does not move its key.
         for (key, value) in fields {
-            if let Some((_, old)) = entries.iter_mut().find(|(k, _)| k.as_str() == Some(key)) {
+            let name = key.as_str()?;
+            if let Some((_, old)) = entries.iter_mut().find(|(k, _)| k.as_str() == Some(name)) {
                 *old = value;
             } else {
-                entries.push((Self::text(key), value));
+                entries.push((key, value));
             }
         }
         Some(Self::Map(entries.into()))
@@ -205,7 +243,7 @@ impl<'a> V<'a> {
     pub fn as_str(&self) -> Option<&str> {
         match self {
             Self::Text(s) => Some(s),
-            Self::Owned(s) => Some(s),
+            Self::Owned(s) | Self::Safe(s) => Some(s),
             _ => None,
         }
     }
@@ -220,6 +258,9 @@ impl<'a> V<'a> {
 
     pub fn is_string(&self) -> bool {
         self.as_str().is_some()
+    }
+    pub fn is_safe(&self) -> bool {
+        matches!(self, Self::Safe(_))
     }
     pub fn is_undefined(&self) -> bool {
         matches!(self, Self::Undefined)
@@ -279,7 +320,7 @@ impl<'a> V<'a> {
             Self::Int(n) => *n != 0,
             Self::Json(Json::Number(n)) => n.as_f64()? != 0.0,
             Self::Text(s) => !s.is_empty(),
-            Self::Owned(s) => !s.is_empty(),
+            Self::Owned(s) | Self::Safe(s) => !s.is_empty(),
             _ => self.len()? != 0,
         })
     }
@@ -287,7 +328,7 @@ impl<'a> V<'a> {
     pub fn write(&self, out: &mut String) -> Option<()> {
         match self {
             Self::Text(s) => out.push_str(s),
-            Self::Owned(s) => out.push_str(s),
+            Self::Owned(s) | Self::Safe(s) => out.push_str(s),
             Self::Int(n) => write!(out, "{n}").ok()?,
             Self::Bool(b) => out.push_str(if *b { "True" } else { "False" }),
             Self::Null => out.push_str("None"),
@@ -420,12 +461,18 @@ impl<'a> V<'a> {
                     || matches!(self, Self::Undefined | Self::Null)
             }
             "string" => self.is_string(),
+            "safe" | "escaped" => self.is_safe(),
             _ => return None,
         })
     }
 
     pub fn filter(&self, name: &str, args: &[Self]) -> Option<Self> {
         match (name, args) {
+            // These filters retain safety where the corresponding Python
+            // methods or direct character indexing would drop it.
+            ("trim" | "lower" | "upper" | "last", _) if self.is_safe() => {
+                self.builtin_filter(name, args, &[])
+            }
             ("default" | "d", [] | [_] | [_, _]) => {
                 let lax = if let Some(flag) = args.get(1) {
                     flag.truth()?
@@ -452,7 +499,12 @@ impl<'a> V<'a> {
                 Some(self.at(idx).unwrap_or(Self::Undefined))
             }
             ("list", []) => Some(Self::list(self.iter_values()?)),
-            ("safe" | "string", []) if self.is_string() => Some(self.clone()),
+            ("safe", []) => match self {
+                Self::Owned(s) | Self::Safe(s) => Some(Self::Safe(s.clone())),
+                Self::Text(s) => Some(Self::Safe(Rc::from(*s))),
+                _ => None,
+            },
+            ("string", []) if self.is_string() => Some(self.clone()),
             ("string", []) => {
                 let mut out = String::new();
                 self.write(&mut out)?;
@@ -460,8 +512,7 @@ impl<'a> V<'a> {
             }
             ("tojson", [] | [_]) => {
                 // Use the reference serializer for its HTML-safe escaping,
-                // spacing, key order and float formatting. Templates inspecting
-                // the safe flag or using autoescaping fall back to the VM.
+                // spacing, key order, float formatting and safety marker.
                 use minijinja::{Value, value::Serde};
                 let value = match self {
                     Self::Json(data) => Value::from(Serde(*data)),
@@ -473,7 +524,7 @@ impl<'a> V<'a> {
                 };
                 let kwargs = std::iter::empty::<(String, Value)>().collect();
                 let json = minijinja::filters::tojson(&value, indent, kwargs).ok()?;
-                Some(Self::owned(json.as_str()?.to_owned()))
+                Self::import_string(&json)
             }
             ("bool", []) => Some(Self::bool(self.truth()?)),
             ("trim", _) => self.method("strip", args),
@@ -546,6 +597,10 @@ impl<'a> V<'a> {
         }
         let s = self.as_str()?;
         Some(match (name, args) {
+            // pycompat delegates these two methods to the builtin filters.
+            ("capitalize" | "split", _) if self.is_safe() => {
+                return self.builtin_filter(name, args, &[]);
+            }
             ("lower", []) => Self::owned(s.to_lowercase()),
             ("upper", []) => Self::owned(s.to_uppercase()),
             ("capitalize", []) if s.is_ascii() => {
@@ -573,7 +628,7 @@ impl<'a> V<'a> {
                     return Some(Self::Text(trim(borrowed, name, extra)));
                 }
                 let trimmed = trim(s, name, extra);
-                if trimmed.len() == s.len() {
+                if trimmed.len() == s.len() && !self.is_safe() {
                     self.clone()
                 } else {
                     Self::owned(trimmed.to_owned())
@@ -630,6 +685,7 @@ impl<'a> V<'a> {
             Self::Bool(b) => Value::from(*b),
             Self::Int(i) => Value::from(*i),
             Self::Json(Json::Number(n)) => Value::from(minijinja::value::Serde(n)),
+            Self::Safe(s) => Value::from_safe_string(s.to_string()),
             _ => Value::from(self.as_str()?),
         })
     }
@@ -694,7 +750,7 @@ impl<'a> V<'a> {
             "or" => if self.truth()? { self } else { rhs }.clone(),
             "+" if self.is_string() && rhs.is_string() => {
                 let (a, b) = (self.as_str()?, rhs.as_str()?);
-                Self::owned([a, b].concat())
+                self.concatenated(rhs, [a, b].concat())
             }
             "+" if self.is_sequence() && rhs.is_sequence() => {
                 if matches!(self, Self::Pair(_)) || matches!(rhs, Self::Pair(_)) {
@@ -715,7 +771,7 @@ impl<'a> V<'a> {
                 let mut s = String::new();
                 self.write(&mut s)?;
                 rhs.write(&mut s)?;
-                Self::owned(s)
+                self.concatenated(rhs, s)
             }
             "+" => Self::int(self.as_i64()?.checked_add(rhs.as_i64()?)?),
             "-" => Self::int(self.as_i64()?.checked_sub(rhs.as_i64()?)?),

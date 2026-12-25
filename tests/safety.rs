@@ -80,7 +80,7 @@ fn exact_source_and_flags_are_necessary_but_do_not_override_the_trust_policy() {
             .is_err()
     );
     let external = registry.load(src, flags).unwrap();
-    let checked = registry.load_trusted(src, flags).unwrap();
+    let checked = registry.load_checked(src, flags).unwrap();
     assert_eq!(external.route(), Route::BoundedVm);
     assert_eq!(checked.route(), Route::CheckedAot);
     assert_eq!(external.reflection(), checked.reflection());
@@ -189,7 +189,7 @@ fn concurrent_checked_and_dynamic_requests_keep_their_own_state() {
     registry.register(template!("{{ name.strip() }}")).unwrap();
     let flags = Options::default();
     let dynamic = registry.load("{{ name.strip() }}", flags).unwrap();
-    let checked = registry.load_trusted("{{ name.strip() }}", flags).unwrap();
+    let checked = registry.load_checked("{{ name.strip() }}", flags).unwrap();
     std::thread::scope(|scope| {
         for t in [&dynamic, &checked] {
             for i in 0..8 {

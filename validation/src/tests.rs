@@ -595,3 +595,25 @@ fn build_time_catalog_requires_exact_identity_and_ignores_duplicates() {
             .matches("{{ x }}", opts)
     );
 }
+
+#[test]
+fn catalog_routes_once_and_unknown_templates_use_the_vm() {
+    use minijinja_aot::{Options, Route};
+    let opts = Options::default();
+    let t = catalog::load_trusted("{{ x }}", opts).unwrap();
+    assert_eq!(t.route(), Route::DirectAot);
+    for v in ["hello", "world"] {
+        let r = t.render(&json!({"x":v})).unwrap();
+        assert_eq!(r.output, v);
+        assert_eq!(r.backend, Backend::Native);
+    }
+    for miss in [
+        catalog::load_trusted("{{ y }}", opts).unwrap(),
+        empty_catalog::load_trusted("{{ y }}", opts).unwrap(),
+    ] {
+        assert_eq!(miss.route(), Route::BoundedVm);
+        let r = miss.render_json(br#"{"y":"custom"}"#).unwrap();
+        assert_eq!(r.output, "custom");
+        assert_eq!(r.backend, Backend::Fallback);
+    }
+}

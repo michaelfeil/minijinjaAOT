@@ -6,7 +6,11 @@
 //! Only run generated code for trusted templates and pure helpers.
 #![forbid(unsafe_code)]
 
+#[doc(hidden)]
+pub mod build_runner;
 mod registry;
+mod runtime;
+pub use runtime::{RuntimeCompiler, RuntimeTemplate, Specialized, WorkerStatus};
 #[doc(hidden)]
 pub mod rt;
 mod value;
@@ -14,7 +18,9 @@ pub use registry::{Limits, Loaded, Registry, Route};
 
 pub use minijinja;
 use minijinja::{Environment, Error, Value, value::Serde};
-pub use minijinja_aot_compiler::{Artifact, Options, Reflection, Report, compile, reflect};
+pub use minijinja_aot_compiler::{
+    Artifact, Options, Reflection, Report, TextPlan, compile, reflect,
+};
 pub use minijinja_aot_macros::{template, template_file};
 pub use serde_json;
 use serde_json::Value as Json;
@@ -37,6 +43,8 @@ pub enum Audit {
     Mismatch { byte: usize },
     Panicked,
     Quarantined,
+    VmOnly,
+    Busy,
 }
 
 #[derive(Debug)]

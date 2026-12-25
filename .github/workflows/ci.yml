@@ -26,3 +26,8 @@ jobs:
           printf '%s\n' '{"messages":[],"generate":true}' 'broken' '{"messages":[]}' |
             "$cli" serve "$template" --strict-native |
             jq -se '. == [{"output":"[assistant]","backend":"native"},{"error":"invalid JSON context"},{"output":"","backend":"native"}]'
+      - name: Load runtime templates with and without a Rust toolchain
+        run: |
+          cargo build --locked --release --example runtime
+          env PATH="" target/release/examples/runtime
+          target/release/examples/runtime --native

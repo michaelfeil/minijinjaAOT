@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 mod codegen;
 mod generation;
+mod plan;
+pub use plan::TextPlan;
 mod reflection;
 pub use codegen::{Artifact, Report, compile};
 use minijinja::{Environment, Error, syntax::SyntaxConfig};

@@ -1,8 +1,8 @@
 # minijinjaAOT
 
-Compile trusted MiniJinja templates into Rust at build time or when loading a model. Inspect templates without running them. For sources that arrive with a request, use the bounded MiniJinja VM.
+Load MiniJinja templates at model startup without a Rust toolchain, or compile trusted templates into native Rust. Inspect templates without running them. For sources that arrive with a request, use the bounded MiniJinja VM.
 
-**Experimental.** Checked rendering returns MiniJinja's bytes or error on every request. It also runs the generated candidate on successful renders, so this mode costs more than the VM alone. Native-only timings measure the optimization opportunity. They do not describe the default renderer.
+**Experimental.** Checked rendering returns MiniJinja's bytes or error on every request. When a native candidate is attached, checked rendering also runs it on successful renders and costs more than the VM alone. Native-only timings measure the optimization opportunity. They do not describe the default renderer.
 
 This project targets MiniJinja 3.1.0 with text output, lenient undefined handling, ordered JSON and Python-compatible methods. The VM covers syntax outside the native subset. Python Jinja extensions, custom loaders and model-specific functions can require additional integration.
 
@@ -22,13 +22,58 @@ template=validation/templates/chat.j2
 "$cli" bench "$template" examples/chat.json --iterations 100
 ```
 
+## Runtime loading for model servers
+
+Start with `RuntimeCompiler::prepare` when you discover a chat template in model configuration. The application binary already contains the parser, renderer and VM. **No Cargo, rustc, subprocess, dynamic library or writable directory is needed for this path.** Load each template once, then share the immutable handle across requests.
+
+```rust
+use minijinja_aot::{Options, RuntimeCompiler, serde_json::json};
+
+let options = Options {
+    trim_blocks: true,
+    lstrip_blocks: true,
+    text_only_generation: true,
+    ..Options::default()
+};
+let source = "{% for m in messages %}[{{ m.role }}]{{ m.content }}{% endfor %}";
+let renderer = RuntimeCompiler::default().prepare(source, options)?;
+let request = json!({"messages":[{"role":"user","content":"Hello"}]});
+assert_eq!(renderer.render(&request)?, "[user]Hello");
+let result = renderer.render_specialized(&request)?;
+assert!(result.used_plan);
+assert_eq!(result.output, "[user]Hello");
+```
+
+Choose the method based on the guarantee you need.
+
+* `render_json` and `render` return MiniJinja's result with configured budgets. For external JSON bytes, use `render_json` so the byte limit applies before parsing.
+* `render_specialized` opts into an in-process text plan for trusted, already-parsed JSON. This is a small instruction interpreter with precompiled Rust operations. It handles raw text, direct string fields, literal string equality branches and one simple array loop. The compiler checks the entire syntax tree. The renderer checks each field access and its type. Missing keys, wrong types, an output overrun or unsupported syntax discard any partial result and use the VM. The plan enforces the final output limit. The caller must bound the input. Successful plan renders skip VM fuel accounting and per-request VM comparison.
+* `has_text_plan()` reports static eligibility. `used_plan` reports a hit on an actual request. See the [equivalence argument and differential tests](compiler/src/plan.rs). The argument relies on the fixed MiniJinja environment and the listed preconditions. There is no machine-checked proof. Expect complex templates with macros, filters, tool calls or assignments to take the VM path.
+
+### Optional native comparison worker
+
+For a trusted source, call `prepare_trusted_native(source, options)` instead of `prepare`. This additionally emits Rust, runs Cargo offline at model load and opens one persistent child process per handle. The compiler, dependency cache, matching workspace and a private writable artifact cache are deployment requirements for this option. `MJAOT_RUNTIME_DIR` can select the deployed workspace when the original build directory is unavailable. Use `MJAOT_CACHE_DIR` for the private artifact cache. Reuse the same handle for the life of the model. Subsequent startups recheck Cargo's cache. Compilation has no fixed deadline.
+
+`render_audited_json` and `render_audited` run the bounded VM in the parent first. The worker receives only the context over a length-prefixed pipe. The parent compares its answer against the reference in bounded chunks. A guard declines one request. A mismatch or native panic retires the worker. A worker that exits, stalls or sends an invalid response is dropped. Concurrent calls skip a busy worker and return the reference. The default worker response timeout is five seconds. It applies to communication after the build, including the startup handshake.
+
+Check `worker_status()`, `preparation_time()` and `audit` for diagnostics. A missing toolchain or failed build leaves the VM usable. Template syntax errors still fail loading. The checked worker is for parity measurement and pays for both engines and data transfer. The independent `render_specialized` method never invokes the worker.
+
+See [the runnable example](examples/runtime.rs). Measure startup and warmed 129- and 8,001-message renders with [the benchmark](examples/runtime_bench.rs). Use an empty, private worker cache to measure a first build.
+
+```sh
+cargo run --release --locked --example runtime
+cargo run --release --locked --example runtime -- --native
+cargo run --release --locked --example runtime_bench
+```
+
 ## Reflection and execution
 
 | When the source becomes known | API | What happens |
 | --- | --- | --- |
 | Application build | `template!`, `template_file!`, `compile` | Generate Rust and embed reflection metadata. Deployed applications need no Cargo or template files. |
+| Model startup, source discovered at runtime | `RuntimeCompiler::prepare` | Analyze a restricted text plan and cache the bounded VM in memory. |
 | Model startup, prebuilt source | `Registry::load_trusted` | Check exact source bytes and all syntax flags against registered templates. A miss uses the bounded VM. |
-| Model startup, new trusted source | `mjaot prepare`, `mjaot serve` | Build and cache a Rust executable locally. Reuse one process across JSON Lines requests. |
+| Model startup, new trusted source | `prepare_trusted_native`, `mjaot prepare`, `mjaot serve` | Build and cache a Rust executable locally. Reuse one process across JSON Lines requests. |
 | External or changing source | `Registry::load`, `Registry::load_bundle` | Parse, reflect and retain a VM template. Enforce input, output and fuel limits even for a registered source. |
 
 ### Inspect without rendering

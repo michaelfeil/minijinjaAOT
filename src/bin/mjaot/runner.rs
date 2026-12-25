@@ -18,12 +18,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::panic::set_hook(Box::new(|_| eprintln!("renderer panic")));
     let mut args = std::env::args().skip(1);
     let mode = args.next().ok_or("missing renderer mode")?;
-    let strict = args
-        .next()
-        .ok_or("missing renderer policy")?
-        .parse::<bool>()?;
+    let policy = args.next().ok_or("missing renderer policy")?;
     let template = generated::template();
     let input = io::stdin().lock();
+    if mode == "candidate" {
+        let limit = policy
+            .parse::<usize>()
+            .map_err(|_| "invalid candidate byte limit")?;
+        candidate(template, input, io::stdout().lock(), limit)
+            .map_err(|_| "candidate protocol failed")?;
+        return Ok(());
+    }
+    let strict = policy.parse::<bool>()?;
     if mode == "serve" {
         return Ok(serve(
             template,
@@ -45,6 +51,56 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             mode.parse()?,
             io::stdout().lock(),
         )?;
+    }
+    Ok(())
+}
+
+// Internal worker protocol. The parent always owns VM execution, byte
+// comparison and quarantine. Never expose unverified bytes via run or serve.
+fn candidate(
+    template: &Template,
+    mut input: impl BufRead,
+    mut output: impl Write,
+    limit: usize,
+) -> io::Result<()> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid candidate frame");
+    output.write_all(b"MJAOT001")?;
+    output.flush()?;
+
+    let mut body = Vec::new();
+    // Only EOF between frames is clean. A partial length or body is fatal.
+    while !input.fill_buf()?.is_empty() {
+        let mut header = [0; 8];
+        input.read_exact(&mut header)?;
+        let size = u64::from_le_bytes(header);
+        if size > limit as u64 || size > isize::MAX as u64 {
+            return Err(invalid());
+        }
+        // Grow only as bytes arrive. A forged header alone cannot force an
+        // allocation of the full configured input limit.
+        body.clear();
+        if input.by_ref().take(size).read_to_end(&mut body)? != size as usize {
+            return Err(invalid());
+        }
+        let context = serde_json::from_slice(&body).map_err(|_| invalid())?;
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            template.native_checked(&context)
+        })) {
+            Ok(Ok(text)) => {
+                output.write_all(&[1])?;
+                output.write_all(&(text.len() as u64).to_le_bytes())?;
+                output.write_all(text.as_bytes())?;
+            }
+            Ok(Err(line)) => {
+                output.write_all(&[0])?;
+                output.write_all(&line.to_le_bytes())?;
+            }
+            Err(_) => {
+                output.write_all(&[2])?;
+                return output.flush();
+            }
+        }
+        output.flush()?;
     }
     Ok(())
 }
@@ -199,4 +255,92 @@ pub(crate) fn benchmark(
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use minijinja_aot::Options;
+
+    fn frame(bytes: &[u8]) -> Vec<u8> {
+        let mut buf = (bytes.len() as u64).to_le_bytes().to_vec();
+        buf.extend_from_slice(bytes);
+        buf
+    }
+
+    #[derive(Default)]
+    struct Replies {
+        bytes: Vec<u8>,
+        flushes: Vec<usize>,
+    }
+
+    impl Write for Replies {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.bytes.extend_from_slice(data);
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.flushes.push(self.bytes.len());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn candidate_stream_uses_only_native_and_flushes_each_frame() {
+        // An invalid VM source would make any attempted replay fail.
+        let template = Template::new("{{", Options::default(), |ctx, trace| {
+            trace.set(0x1234);
+            Some(ctx["key"].as_str()?.to_owned())
+        });
+        let value = "你好\n\0";
+        let request = serde_json::to_vec(&serde_json::json!({"key":value})).unwrap();
+        let data = [frame(&request), frame(b"{}"), frame(br#"{"key":""}"#)].concat();
+        let mut replies = Replies::default();
+        candidate(
+            &template,
+            io::BufReader::with_capacity(1, data.as_slice()),
+            &mut replies,
+            request.len(),
+        )
+        .unwrap();
+        let mut expected = b"MJAOT001\x01".to_vec();
+        expected.extend(frame(value.as_bytes()));
+        let first = expected.len();
+        expected.extend([0, 0x34, 0x12, 1]);
+        expected.extend(frame(b""));
+        assert_eq!(replies.bytes, expected);
+        assert_eq!(replies.flushes, [8, first, first + 3, expected.len()]);
+    }
+
+    #[test]
+    fn candidate_rejects_bad_frames_without_echoing_input() {
+        let template = Template::new("{{", Options::default(), |_, _| panic!());
+        for data in [
+            vec![1, 0],
+            16u64.to_le_bytes().to_vec(),
+            u64::MAX.to_le_bytes().to_vec(),
+            frame(b""),
+            frame(b"\xff"),
+            frame(b"{PRIVATE}"),
+            frame(b"{\"PRIVATE\":true} "),
+            [frame(b"{PRIVATE}"), frame(b"{}")].concat(),
+        ] {
+            let mut replies = Replies::default();
+            let err = candidate(&template, data.as_slice(), &mut replies, 16).unwrap_err();
+            assert!(!err.to_string().contains("PRIVATE"));
+            assert_eq!(replies.bytes, b"MJAOT001");
+            assert_eq!(replies.flushes, [8]);
+        }
+    }
+
+    #[test]
+    fn candidate_panic_is_terminal() {
+        let template = Template::new("", Options::default(), |_, _| panic!("test panic"));
+        let data = [frame(b"{}"), frame(b"{}")].concat();
+        let mut replies = Replies::default();
+        candidate(&template, data.as_slice(), &mut replies, 2).unwrap();
+        assert_eq!(replies.bytes, b"MJAOT001\x02");
+        assert_eq!(replies.flushes, [8, 9]);
+    }
 }

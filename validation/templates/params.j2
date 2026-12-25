@@ -1,0 +1,2 @@
+{% macro title(name, salutation='Hi') %}{{ salutation }} {{ name|trim }}{% endmacro -%}
+{{ title(name) }}|{{ title(name, 'Welcome') }}|{{ title(salutation='Hello', name=name) }}

@@ -1,0 +1,165 @@
+//! Implementation support for generated modules. Rebuild modules when updating the compiler.
+pub use crate::value::V;
+pub use serde_json::Value as Json;
+use std::collections::HashMap;
+
+pub struct Trace<'a> {
+    pub(crate) line: std::cell::Cell<u16>,
+    pub(crate) helpers: &'a [(&'static str, crate::Helper)],
+}
+impl Trace<'_> {
+    #[inline]
+    pub fn set(&self, line: u16) {
+        self.line.set(line)
+    }
+
+    #[inline]
+    pub fn root<'a>(&self, ctx: &'a Json, key: &str) -> Option<V<'a>> {
+        if let Some(v) = ctx.get(key) {
+            return Some(V::json(v));
+        }
+        if self.helpers.iter().any(|(k, _)| *k == key) {
+            return None;
+        }
+        Some(V::Undefined)
+    }
+
+    pub fn call<'a>(&self, name: &str, args: &[V<'a>]) -> Option<V<'a>> {
+        let (_, f) = self.helpers.iter().find(|(k, _)| *k == name)?;
+        let mut budget = 100_000;
+        let args = args
+            .iter()
+            .map(|x| x.export(&mut budget, 64))
+            .collect::<Option<Vec<_>>>()?;
+        V::import(&f(&args).ok()?, 64)
+    }
+}
+
+pub fn sequence(v: V<'_>) -> Option<V<'_>> {
+    // Stock string iterators do not expose an exact length to loop metadata.
+    if v.is_string() {
+        return None;
+    }
+    if v.is_sequence() {
+        Some(v)
+    } else {
+        Some(V::list(v.iter_values()?))
+    }
+}
+
+pub struct Range {
+    start: i64,
+    step: i64,
+    len: usize,
+}
+
+pub fn lazy_range(args: &[V<'_>]) -> Option<Range> {
+    let (n, end, step) = match args {
+        [hi] => (0, hi.as_i64()?, 1),
+        [lo, hi] => (lo.as_i64()?, hi.as_i64()?, 1),
+        [lo, hi, step] => (lo.as_i64()?, hi.as_i64()?, step.as_i64()?),
+        _ => return None,
+    };
+    if step == 0 || step == i64::MIN {
+        return None;
+    }
+    let distance = if step > 0 {
+        end.checked_sub(n)?
+    } else {
+        n.checked_sub(end)?
+    };
+    let len = (distance.max(0) as u64).div_ceil(step.unsigned_abs());
+    if len > 100_000 {
+        return None;
+    }
+    Some(Range {
+        start: n,
+        step,
+        len: len as usize,
+    })
+}
+
+impl Range {
+    pub fn len(&self) -> Option<usize> {
+        Some(self.len)
+    }
+    pub fn is_empty(&self) -> Option<bool> {
+        Some(self.len == 0)
+    }
+    pub fn at<'a>(&self, index: usize) -> Option<V<'a>> {
+        if index >= self.len {
+            return None;
+        }
+        Some(V::int(
+            self.start
+                .checked_add(self.step.checked_mul(index as i64)?)?,
+        ))
+    }
+}
+pub fn range<'a>(args: &[V<'a>]) -> Option<V<'a>> {
+    let r = lazy_range(args)?;
+    let values = (0..r.len).map(|i| r.at(i)).collect::<Option<Vec<_>>>()?;
+    Some(V::View(values.into()))
+}
+
+pub trait Indexable<'a> {
+    fn size(&self) -> Option<usize>;
+    fn element(&self, index: usize) -> Option<V<'a>>;
+}
+impl<'a> Indexable<'a> for V<'a> {
+    fn size(&self) -> Option<usize> {
+        self.len()
+    }
+    fn element(&self, index: usize) -> Option<V<'a>> {
+        self.at(index)
+    }
+}
+impl<'a> Indexable<'a> for Range {
+    fn size(&self) -> Option<usize> {
+        self.len()
+    }
+    fn element(&self, index: usize) -> Option<V<'a>> {
+        self.at(index)
+    }
+}
+
+pub fn metadata<'a>(seq: &impl Indexable<'a>, idx: usize, key: &str) -> Option<V<'a>> {
+    let n = seq.size()?;
+    Some(match key {
+        "index" => V::int(idx as i64 + 1),
+        "index0" => V::int(idx as i64),
+        "revindex" => V::int((n - idx) as i64),
+        "revindex0" => V::int((n - idx - 1) as i64),
+        "first" => V::bool(idx == 0),
+        "last" => V::bool(idx + 1 == n),
+        "length" => V::int(n as i64),
+        "previtem" => idx
+            .checked_sub(1)
+            .and_then(|i| seq.element(i))
+            .unwrap_or(V::Undefined),
+        "nextitem" => seq.element(idx + 1).unwrap_or(V::Undefined),
+        _ => return None,
+    })
+}
+
+/// A stable, non-unique hash join over immutable JSON records. The address
+/// check makes caching safe even if an expression changes between iterations.
+#[derive(Default)]
+pub struct Join<'a> {
+    source: Option<&'a Json>,
+    rows: HashMap<&'a str, Vec<usize>>,
+}
+impl<'a> Join<'a> {
+    pub fn matches(&mut self, source: &V<'a>, key: &str, needle: &V<'a>) -> Option<&[usize]> {
+        let V::Json(array) = *source else { return None };
+        if !self.source.is_some_and(|s| std::ptr::eq(s, array)) {
+            self.rows.clear();
+            for (i, row) in array.as_array()?.iter().enumerate() {
+                let id = row.get(key)?.as_str()?;
+                self.rows.entry(id).or_default().push(i);
+            }
+            self.source = Some(array);
+        }
+        Some(self.rows.get(needle.as_str()?).map_or(&[], Vec::as_slice))
+    }
+}

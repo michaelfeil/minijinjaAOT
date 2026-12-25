@@ -1,0 +1,6 @@
+{{- store|upper -}}
+{%- for line in lines -%}
+    {{- '\n' -}}{{ loop.index }}. {{ line.label|trim }}: {{ line.unit * line.quantity }}
+{%- else -%}
+    {{- '\n(empty)' -}}
+{%- endfor -%}

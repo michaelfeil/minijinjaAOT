@@ -1,0 +1,7 @@
+{%- set ns = namespace(last=-1) -%}
+{%- for m in messages -%}
+    {%- if m.role == 'user' -%}
+        {%- set ns.last = loop.index0 -%}
+    {%- endif -%}
+{%- endfor -%}
+{{ ns.last }}

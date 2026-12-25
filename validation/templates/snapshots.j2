@@ -1,0 +1,9 @@
+{%- set ns = namespace(items=seed) -%}
+{%- set alias = ns -%}
+{%- set original = ns.items -%}
+{%- for value in values -%}
+    {%- set previous = ns.items -%}
+    {%- set alias.items = alias.items + [value] -%}
+    [{{ previous|join(',') }}>{{ ns.items|join(',') }}]
+{%- endfor -%}
+[original={{ original|join(',') }}]

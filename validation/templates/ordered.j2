@@ -1,0 +1,11 @@
+{%- for turn in turns -%}
+    [user]{{ turn.question }}
+    {%- for call in turn.calls -%}
+        [call {{ call.id }}]{{ call.name }}({{ call.argument }})
+        {%- for result in turn.results -%}
+            {%- if result.id == call.id -%}
+                [result {{ result.id }}]{{ result.value }}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- endfor -%}
+{%- endfor -%}

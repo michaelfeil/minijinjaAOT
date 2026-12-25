@@ -1,0 +1,9 @@
+{%- set ns = namespace(id='a') -%}
+{%- for turn in turns -%}
+    {%- for row in turn.results -%}
+        {%- if row.id == ns.id -%}
+            {{ row.id }}
+            {%- set ns.id = row.next -%}
+        {%- endif -%}
+    {%- endfor -%}
+{%- endfor -%}

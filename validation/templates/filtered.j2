@@ -1,0 +1,10 @@
+{%- set banner -%}
+    {%- with prefix=title|upper, count=items|length -%}
+        [{{ prefix }}:{{ count }}]
+    {%- endwith -%}
+{%- endset -%}
+{{ banner }}
+{%- for item in items if item.enabled -%}
+    ({{ loop.previtem.label if not loop.first else '-' }},{{ item.label }},{{ loop.nextitem.label if not loop.last else '-' }})
+{%- else -%}[empty]
+{%- endfor -%}

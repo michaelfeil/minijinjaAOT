@@ -1,0 +1,6 @@
+{%- macro countdown(n) -%}
+    {%- if n > 0 -%}{{ n }} {{ countdown(n-1) }}
+    {%- else -%}go
+    {%- endif -%}
+{%- endmacro -%}
+{{ countdown(start) }}

@@ -1,0 +1,5 @@
+{%- set row = dict(msg, extra=foo, role='curated', suffix='end') -%}
+{%- for key in row -%}
+    [{{ key }}={{ row[key] }}]
+{%- endfor -%}
+[original={{ msg.role }}]

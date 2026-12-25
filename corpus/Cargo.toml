@@ -1,0 +1,11 @@
+[package]
+name = "mjaot-corpus"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+minijinja-aot = { path = ".." }
+
+[build-dependencies]
+minijinja-aot-compiler = { path = "../compiler" }

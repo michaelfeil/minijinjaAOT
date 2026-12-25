@@ -1,0 +1,7 @@
+{%- for item in items -%}
+    {%- if item == 'skip' -%}{% continue %}{%- endif -%}
+    {%- if item == 'stop' -%}{% break %}{%- endif -%}
+    [{{ item }}]
+{%- else -%}
+    [empty]
+{%- endfor -%}

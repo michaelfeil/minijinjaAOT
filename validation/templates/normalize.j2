@@ -1,0 +1,13 @@
+{%- set history = namespace(rows=[], users=[]) -%}
+{%- for msg in messages -%}
+    {%- set role = 'user' if msg.role == 'human' else msg.role -%}
+    {%- set row = dict(msg, role=role, content=msg.content|trim, turn=loop.index0) -%}
+    {%- set history.rows = history.rows + [row] -%}
+    {%- if role == 'user' -%}
+        {%- set history.users = history.users + [loop.index0] -%}
+    {%- endif -%}
+{%- endfor -%}
+[users={{ history.users|join(',') }}]
+{%- for row in history.rows -%}
+    [{{ row.turn }}:{{ row.role }}]{{ row.content }}
+{%- endfor -%}

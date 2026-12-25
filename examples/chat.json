@@ -1,0 +1,9 @@
+{
+  "messages": [
+    {"role":"system","content":"Answer briefly."},
+    {"role":"user","content":[{"type":"image"},{"type":"text","text":"Which instrument?"}]},
+    {"role":"assistant","content":" A cello. "},
+    {"role":"user","content":"How many strings?"}
+  ],
+  "generate":true
+}

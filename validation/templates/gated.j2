@@ -1,0 +1,6 @@
+[{{ prefix }}]
+{%- if rich -%}
+    {% autoescape "html" %}{{ text }}{% endautoescape %}
+{%- else -%}
+    {{- text -}}
+{%- endif -%}

@@ -1,0 +1,427 @@
+use super::*;
+
+impl<'t, 's> Compiler<'t, 's> {
+    // Flatten string-producing expression trees at output sites only. No
+    // concatenation may change the result of an intermediate numeric add.
+    // If any operand of a string + is dynamic, guard its type before writing.
+    fn emit(&mut self, e: &Expr<'s>, s: &Scope<'s>, require_string: bool) -> String {
+        match e {
+            Expr::Const(c) if c.value.as_str().is_some() => {
+                format!("out.push_str({:?});", c.value.as_str().unwrap())
+            }
+            Expr::BinOp(b) if matches!(b.op, BinOpKind::Concat) => {
+                self.emit(&b.left, s, false) + &self.emit(&b.right, s, false)
+            }
+            Expr::BinOp(b) if matches!(b.op, BinOpKind::Add) && (require_string || has_text(e)) => {
+                self.emit(&b.left, s, true) + &self.emit(&b.right, s, true)
+            }
+            _ if require_string => format!("out.push_str(({}).as_str()?);", self.expr(e, s)),
+            _ => format!("({}).write(&mut out)?;", self.expr(e, s)),
+        }
+    }
+
+    pub(super) fn block(&mut self, body: &[Stmt<'s>], s: &Scope<'s>) -> String {
+        let mut code = String::new();
+        for stmt in body {
+            let line = match stmt {
+                Stmt::Template(n) => n.span().start_line,
+                Stmt::EmitExpr(n) => n.span().start_line,
+                Stmt::EmitRaw(n) => n.span().start_line,
+                Stmt::ForLoop(n) => n.span().start_line,
+                Stmt::IfCond(n) => n.span().start_line,
+                Stmt::WithBlock(n) => n.span().start_line,
+                Stmt::Set(n) => n.span().start_line,
+                Stmt::SetBlock(n) => n.span().start_line,
+                Stmt::AutoEscape(n) => n.span().start_line,
+                Stmt::FilterBlock(n) => n.span().start_line,
+                Stmt::Block(n) => n.span().start_line,
+                Stmt::Import(n) => n.span().start_line,
+                Stmt::FromImport(n) => n.span().start_line,
+                Stmt::Extends(n) => n.span().start_line,
+                Stmt::Include(n) => n.span().start_line,
+                Stmt::Macro(n) => n.span().start_line,
+                Stmt::CallBlock(n) => n.span().start_line,
+                Stmt::Continue(n) => n.span().start_line,
+                Stmt::Break(n) => n.span().start_line,
+                Stmt::Do(n) => n.span().start_line,
+            };
+            code += &format!("at.set({line});");
+            self.report.statements += 1;
+            code += &match stmt {
+                Stmt::EmitRaw(r) => format!("out.push_str({:?});", r.raw),
+                Stmt::EmitExpr(e) => self.emit(&e.expr, s, false),
+                Stmt::IfCond(c) => {
+                    let cond = self.expr(&c.expr, s);
+                    let yes = self.block(&c.true_body, s);
+                    let no = self.block(&c.false_body, s);
+                    format!("if ({cond}).truth()? {{\n{yes}}} else {{\n{no}}}")
+                }
+                Stmt::Set(a) => self.set_stmt(a, s),
+                Stmt::SetBlock(a) if a.filter.is_none() => {
+                    let sub = Scope {
+                        capture: true,
+                        ..s.clone()
+                    };
+                    let body = self.block(&a.body, &sub);
+                    self.assign(
+                        &a.target,
+                        &format!("{{let mut out=String::new();{body} V::owned(out)}}"),
+                        s,
+                    )
+                }
+                Stmt::ForLoop(f) if !f.recursive => self.for_loop(f, s),
+                Stmt::Break(_) if s.loop_id.is_some() && !s.capture => "break;".into(),
+                Stmt::Continue(_) if s.loop_id.is_some() && !s.capture => "continue;".into(),
+                Stmt::WithBlock(w) => {
+                    let mut sub = Scope {
+                        root: false,
+                        ..s.clone()
+                    };
+                    let mut names = BTreeSet::new();
+                    for (e, _) in &w.assignments {
+                        targets(e, &mut names)
+                    }
+                    assigned(&w.body, &mut names);
+                    let mut block = self.locals(names, &mut sub);
+                    for (l, r) in &w.assignments {
+                        let value = self.expr(r, &sub);
+                        block += &self.assign(l, &value, &sub);
+                    }
+                    block += &self.block(&w.body, &sub);
+                    format!("{{{block}}}")
+                }
+                Stmt::Macro(m)
+                    if s.root
+                        && self
+                            .macros
+                            .get(m.name)
+                            .is_some_and(|(_, decl)| std::ptr::eq(*decl, &**m)) =>
+                {
+                    format!("active[{}]=true;", self.macros[m.name].0)
+                }
+                _ => {
+                    let reason = match stmt {
+                        Stmt::AutoEscape(_) => "autoescape block",
+                        Stmt::Macro(_) => "conditional or nested macro",
+                        Stmt::Include(_)
+                        | Stmt::Import(_)
+                        | Stmt::Extends(_)
+                        | Stmt::FromImport(_)
+                        | Stmt::Block(_) => "multi-template operation",
+                        Stmt::FilterBlock(_) => "filter block",
+                        Stmt::ForLoop(_) => "recursive loop",
+                        Stmt::CallBlock(_) => "call block",
+                        Stmt::Do(_) => "do",
+                        _ => "unsupported statement",
+                    };
+                    self.guard(reason);
+                    "return None;".to_owned()
+                }
+            };
+            code.push('\n');
+        }
+        code
+    }
+
+    fn set_stmt(&mut self, a: &Set<'s>, s: &Scope<'s>) -> String {
+        // A write-only target does not necessarily appear in a macro's
+        // closure. Let the VM decide which non-local names it captured.
+        if s.in_macro
+            && let Some((owner, _)) = field(&a.target)
+            && !s.locals.contains_key(owner)
+        {
+            self.guard("macro writes to external namespace");
+            return "return None;".to_owned();
+        }
+        // Mutate only an unaliased prefix; any captured snapshot is separated
+        // by the runtime. A macro on the RHS could mutate the destination.
+        if let Some((owner, key)) = field(&a.target)
+            && let Expr::BinOp(b) = &a.expr
+            && matches!(b.op, BinOpKind::Add)
+            && field(&b.left) == Some((owner, key))
+            && let Expr::List(l) = &b.right
+            && let [item] = l.items.as_slice()
+        {
+            let before = self.macro_calls;
+            let rhs = self.expr(item, s);
+            if self.macro_calls == before {
+                self.report.list_appends += 1;
+                let receiver = self.read(owner, s);
+                return format!("({receiver}).append_field({key:?},{rhs})?;");
+            }
+        }
+        let value = self.expr(&a.expr, s);
+        self.assign(&a.target, &value, s)
+    }
+    fn assign(&mut self, target: &Expr<'s>, value: &str, s: &Scope<'s>) -> String {
+        match target {
+            Expr::Var(v) => match s.locals.get(v.id).or_else(|| self.globals.get(v.id)) {
+                Some(slot) => format!("{slot}={value};"),
+                None => "return None;".into(),
+            },
+            Expr::GetAttr(a) => {
+                if s.in_macro
+                    && !matches!(&a.expr,Expr::Var(owner) if s.locals.contains_key(owner.id))
+                {
+                    self.guard("macro writes to external namespace");
+                    return "return None;".to_owned();
+                }
+                let ns = self.expr(&a.expr, s);
+                format!("{{let tmp={value};({ns}).assign({:?},tmp)?;}}", a.name)
+            }
+            Expr::List(l) => {
+                let id = self.id();
+                let mut code = format!(
+                    "let unpack{id}=rt::sequence({value})?;if unpack{id}.len()? != {}{{return None;}}",
+                    l.items.len()
+                );
+                for (i, t) in l.items.iter().enumerate() {
+                    code += &self.assign(t, &format!("unpack{id}.at({i})?"), s)
+                }
+                format!("{{{code}}}")
+            }
+            _ => "return None;".into(),
+        }
+    }
+
+    pub(super) fn macro_fn(&mut self, id: usize, m: &Macro<'s>) -> String {
+        // Macro functions access module bindings, never the caller's loop locals.
+        let mut scope = Scope {
+            in_macro: true,
+            ..Scope::default()
+        };
+        let count = m.args.len();
+        let mut setup = String::new();
+        for (i, arg) in m.args.iter().enumerate().rev() {
+            let Expr::Var(v) = arg else { unreachable!() };
+            if let Some(idx) = i.checked_sub(count - m.defaults.len()) {
+                let default = self.expr(&m.defaults[idx], &scope);
+                setup += &format!("if args[{i}].is_undefined(){{args[{i}]={default};}}\n");
+            }
+            scope.locals.insert(v.id, format!("args[{i}]"));
+        }
+        if identity(m) {
+            self.report.string_shortcuts += 1;
+            setup += "if args[0].is_string(){return Some(args[0].clone());}\n";
+        }
+        let mut names = BTreeSet::new();
+        assigned(&m.body, &mut names);
+        names.retain(|n| !scope.locals.contains_key(n));
+        setup += &self.locals(names, &mut scope);
+        let body = self.block(&m.body, &scope);
+        format!("fn macro{id}<'a>(ctx:&'a Json,at:&::minijinja_aot::rt::Trace<'_>,g:&[V<'a>],active:&[bool],depth:usize,mut args:[V<'a>;{count}])->Option<V<'a>>{{
+            if depth>16 {{return None;}}
+            {setup}
+            let mut out=String::new();
+            {body}
+            Some(V::owned(out))
+        }}\n")
+    }
+
+    fn for_loop(&mut self, f: &ForLoop<'s>, s: &Scope<'s>) -> String {
+        self.report.loops += 1;
+        let id = self.id();
+        let mut code = if let Expr::Call(call) = &f.iter
+            && matches!(&call.expr,Expr::Var(fun) if fun.id=="range")
+            && !s.locals.contains_key("range")
+            && !self.macros.contains_key("range")
+            && f.filter_expr.is_none()
+            && join_key(f).is_none()
+            && !reverse_scan(f)
+            && let Some(args) = self.args(&call.args, s)
+        {
+            self.report.lazy_ranges += 1;
+            format!(
+                "if ctx.get(\"range\").is_some(){{return None;}}let seq{id}=rt::lazy_range(&[{args}])?;\n"
+            )
+        } else {
+            let src = self.expr(&f.iter, s);
+            format!("let seq{id}=rt::sequence({src})?;\n")
+        };
+        let mut names = BTreeSet::new();
+        targets(&f.target, &mut names);
+        let mut sub = Scope {
+            root: false,
+            ..s.clone()
+        };
+        if let Some(filter) = &f.filter_expr {
+            let mut fs = sub.clone();
+            let binding =
+                self.locals(names.clone(), &mut fs) + &self.assign(&f.target, "item.clone()", &fs);
+            let pred = self.expr(filter, &fs);
+            code += &format!(
+                "let mut filtered=Vec::new();for item in seq{id}.iter_values()?{{{binding} if ({pred}).truth()?{{filtered.push(item);}}}}let seq{id}=V::list(filtered);\n"
+            );
+        }
+        sub.loop_id = Some(id);
+        // The loop target always receives a value. Avoid looking up a
+        // shadowed root binding for every iteration just to overwrite it.
+        let mut binding = String::new();
+        for &name in &names {
+            let slot = format!("v{}", self.id());
+            binding += &format!("let mut {slot}:V<'_>;");
+            sub.locals.insert(name, slot);
+        }
+        binding += &self.assign(&f.target, &format!("seq{id}.at(i{id})?"), &sub);
+        let mut other = BTreeSet::new();
+        assigned(&f.body, &mut other);
+        other.retain(|n| !names.contains(n));
+        binding += &self.locals(other, &mut sub);
+        let mut range = format!("0..seq{id}.len()?");
+        let mut stop = "";
+        if let Some((parent, expected)) = s.join
+            && expected == std::ptr::from_ref(f) as usize
+            && let Some((key, needle)) = join_key(f)
+        {
+            let (owner, _) = field(needle).expect("join requires a field");
+            let receiver = self.read(owner, s);
+            // A namespace can change its probe key during an earlier match.
+            code += &format!("if !matches!({receiver},V::Json(Json::Object(_))){{return None;}}");
+            let probe = self.expr(needle, s);
+            // Keep the original inner indices, predicate and loop metadata.
+            range = format!("join{parent}.matches(&seq{id},{key:?},&({probe}))?.iter().copied()");
+            self.report.indexed_joins += 1;
+        } else if reverse_scan(f) {
+            self.report.reverse_scans += 1;
+            // A plain JSON array guarantees that skipped attribute reads are pure.
+            code += &format!("if !matches!(&seq{id},V::Json(Json::Array(_))){{return None;}}");
+            range = format!("({range}).rev()");
+            stop = "break;";
+        }
+        sub.join = None;
+        for child in &f.body {
+            if let Stmt::ForLoop(inner) = child
+                && join_key(inner).is_some()
+            {
+                sub.join = Some((id, std::ptr::from_ref(&**inner) as usize));
+                code += &format!("let mut join{id}=rt::Join::default();\n");
+                break;
+            }
+        }
+        let body = if !stop.is_empty() {
+            let Stmt::IfCond(c) = &f.body[0] else {
+                unreachable!()
+            };
+            let cond = self.expr(&c.expr, &sub);
+            let yes = self.block(&c.true_body, &sub);
+            format!("if ({cond}).truth()?{{{yes}{stop}}}")
+        } else if let Some(c) = invariant_guard(f) {
+            self.report.early_stops += 1;
+            let cond = self.expr(&c.expr, &sub);
+            let yes = self.block(&c.true_body, &sub);
+            format!("if !({cond}).truth()?{{break;}} {yes}")
+        } else {
+            self.block(&f.body, &sub)
+        };
+        code += &format!("for i{id} in {range} {{\n{binding}\n{body}}}\n");
+        if !f.else_body.is_empty() {
+            let empty = self.block(&f.else_body, s);
+            code += &format!("if seq{id}.is_empty()?{{{empty}}}");
+        }
+        format!("{{{code}}}")
+    }
+}
+
+fn identity(m: &Macro) -> bool {
+    let Some(Expr::Var(first)) = m.args.first() else {
+        return false;
+    };
+    let [Stmt::IfCond(cond)] = m.body.as_slice() else {
+        return false;
+    };
+    let Expr::Test(test) = &cond.expr else {
+        return false;
+    };
+    let [Stmt::EmitExpr(out)] = cond.true_body.as_slice() else {
+        return false;
+    };
+    test.name == "string"
+        && test.args.is_empty()
+        && matches!(&test.expr,Expr::Var(v) if v.id==first.id)
+        && matches!(&out.expr,Expr::Var(v) if v.id==first.id)
+        && !m
+            .args
+            .iter()
+            .skip(1)
+            .any(|a| matches!(a,Expr::Var(v) if v.id==first.id))
+}
+
+fn field<'a, 's>(e: &'a Expr<'s>) -> Option<(&'s str, &'a str)> {
+    match e {
+        Expr::GetAttr(a) => match &a.expr {
+            Expr::Var(v) => Some((v.id, a.name)),
+            _ => None,
+        },
+        Expr::GetItem(a) => match (&a.expr, &a.subscript_expr) {
+            (Expr::Var(v), Expr::Const(k)) => Some((v.id, k.value.as_str()?)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+fn eq<'a, 's>(e: &'a Expr<'s>) -> Option<(&'a Expr<'s>, &'a Expr<'s>)> {
+    match e {
+        Expr::BinOp(b) if matches!(b.op, BinOpKind::Eq) => Some((&b.left, &b.right)),
+        Expr::Compare(c) if c.ops.len() == 1 && matches!(c.ops[0].op, CompareOpKind::Eq) => {
+            Some((&c.expr, &c.ops[0].expr))
+        }
+        _ => None,
+    }
+}
+fn simple_predicate<'a, 's>(f: &'a ForLoop<'s>) -> Option<(&'s str, &'a IfCond<'s>)> {
+    let Expr::Var(v) = &f.target else { return None };
+    let [Stmt::IfCond(c)] = f.body.as_slice() else {
+        return None;
+    };
+    (f.filter_expr.is_none() && !f.recursive && c.false_body.is_empty()).then_some((v.id, c))
+}
+fn join_key<'a, 's>(f: &'a ForLoop<'s>) -> Option<(&'a str, &'a Expr<'s>)> {
+    let (name, c) = simple_predicate(f)?;
+    let (l, r) = eq(&c.expr)?;
+    for (a, b) in [(l, r), (r, l)] {
+        let (var, key) = field(a)?;
+        let (other, _) = field(b)?;
+        if var == name && other != name && other != "loop" {
+            return Some((key, b));
+        }
+    }
+    None
+}
+fn reverse_scan(f: &ForLoop) -> bool {
+    let Some((name, c)) = simple_predicate(f) else {
+        return false;
+    };
+    let Some((a, b)) = eq(&c.expr) else {
+        return false;
+    };
+    let [Stmt::Set(set)] = c.true_body.as_slice() else {
+        return false;
+    };
+    field(a).is_some_and(|(v, _)| v == name)
+        && matches!(b,Expr::Const(k) if k.value.as_str().is_some())
+        && field(&set.target).is_some_and(|(v, _)| v != name && v != "loop")
+        && field(&set.expr) == Some(("loop", "index0"))
+}
+
+// When a loop's entire body is guarded by a fixed external field, the
+// first false test implies all subsequent iterations are empty. Input
+// sequences are concrete and side-effect free and the target cannot alias
+// the guard binding. A loop-local reassignment resets on each iteration.
+fn invariant_guard<'a, 's>(f: &'a ForLoop<'s>) -> Option<&'a IfCond<'s>> {
+    let (name, c) = simple_predicate(f)?;
+    let guard = match &c.expr {
+        Expr::UnaryOp(u) if matches!(u.op, UnaryOpKind::Not) => &u.expr,
+        x => x,
+    };
+    let (owner, _) = field(guard)?;
+    (owner != name && owner != "loop").then_some(c)
+}
+
+fn has_text(e: &Expr) -> bool {
+    match e {
+        Expr::Const(c) => c.value.as_str().is_some(),
+        Expr::BinOp(b) if matches!(b.op, BinOpKind::Add) => has_text(&b.left) || has_text(&b.right),
+        Expr::BinOp(b) if matches!(b.op, BinOpKind::Concat) => true,
+        _ => false,
+    }
+}

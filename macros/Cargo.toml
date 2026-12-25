@@ -1,0 +1,17 @@
+[package]
+name = "minijinja-aot-macros"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Compile MiniJinja string literals and template files into Rust at build time"
+repository = "https://github.com/michaelfeil/minijinjaAOT"
+publish = false
+
+[lib]
+proc-macro = true
+
+[dependencies]
+minijinja-aot-compiler = { path = "../compiler" }
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", default-features = false, features = ["parsing", "printing", "proc-macro"] }

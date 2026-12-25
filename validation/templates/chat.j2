@@ -1,0 +1,20 @@
+{%- macro display(value) -%}
+    {%- if value is string -%}{{ value }}
+    {%- else -%}
+        {%- for part in value -%}
+            {%- if part.type == 'text' -%}{{ part.text }}
+            {%- elif part.type == 'image' -%}[image]
+            {%- endif -%}
+        {%- endfor -%}
+    {%- endif -%}
+{%- endmacro -%}
+{%- for m in messages -%}
+    {%- if m.role == 'user' -%}[user]{{ display(m.content) }}
+    {%- elif m.role == 'assistant' -%}
+        [assistant]
+        {%- if m.reasoning is string -%}[plan]{{ m.reasoning }}[/plan]{%- endif -%}
+        {{- display(m.content)|trim -}}
+    {%- elif m.role == 'system' -%}[system]{{ display(m.content) }}
+    {%- endif -%}
+{%- endfor -%}
+{%- if generate -%}[assistant]{%- endif -%}

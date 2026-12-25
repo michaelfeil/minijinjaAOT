@@ -1,0 +1,4 @@
+{% if override %}{% set x = override %}{% endif -%}
+{{ x }}|{% for value in sequence -%}
+    {{ x }}{% if value is string %}{% set x = value %}{% endif %}:{{ x }}|
+{%- endfor -%}{{ x }}

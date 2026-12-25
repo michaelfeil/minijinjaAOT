@@ -1,0 +1,7 @@
+{%- set ns = namespace(items=['old']) -%}
+{%- macro replace_items(target) -%}
+    {%- set target.items = ['replacement'] -%}
+    value
+{%- endmacro -%}
+{%- set ns.items = ns.items + [replace_items(ns)] -%}
+{{ ns.items|join(',') }}

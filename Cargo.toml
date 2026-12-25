@@ -1,0 +1,19 @@
+[workspace]
+members = [".", "compiler", "macros", "validation", "corpus"]
+resolver = "3"
+
+[package]
+name = "minijinja-aot"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Ahead-of-time compilation of MiniJinja templates into native Rust"
+repository = "https://github.com/michaelfeil/minijinjaAOT"
+publish = false
+
+[dependencies]
+minijinja-aot-compiler = { path = "compiler" }
+minijinja-aot-macros = { path = "macros" }
+minijinja = { version = "=3.1.0", features = ["unstable_machinery", "preserve_order", "loop_controls", "adjacent_loop_items", "fuel", "json", "urlencode", "serde"] }
+minijinja-contrib = { version = "=3.1.0", features = ["pycompat"] }
+serde_json = { version = "1", features = ["preserve_order"] }

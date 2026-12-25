@@ -1,0 +1,8 @@
+{% set totals = namespace(count=0, sum=0) %}
+{%- for number in numbers -%}
+    {%- if number > 0 -%}
+        {%- set totals.count = totals.count + 1 -%}
+        {%- set totals.sum = totals.sum + number -%}
+    {%- endif -%}
+{%- endfor -%}
+{{ totals.count }}:{{ totals.sum }}

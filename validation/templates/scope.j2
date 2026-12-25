@@ -1,0 +1,11 @@
+{% set label = 'root' -%}
+{%- for group in groups -%}
+    {%- set label = group.name -%}
+    [{{ loop.index0 }}:{{ label }}]
+    {%- for label in group.items -%}
+        {{ loop.index }}/{{ loop.length }}-{{ label }}{% if not loop.last %};{% endif %}
+    {%- else -%}empty
+    {%- endfor -%}
+    [{{ label }}]
+{%- endfor -%}
+[{{ label }}]

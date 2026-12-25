@@ -1,0 +1,10 @@
+[package]
+name = "minijinja-aot-compiler"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+
+[dependencies]
+minijinja = { version = "=3.1.0", features = ["unstable_machinery", "preserve_order", "loop_controls", "adjacent_loop_items", "fuel", "json", "urlencode", "serde"] }
+minijinja-contrib = { version = "=3.1.0", features = ["pycompat"] }

@@ -1,0 +1,6 @@
+{%- set ns = namespace(items=[]) -%}
+{%- macro update() -%}
+    {%- set ns.items = ['x'] -%}
+    value
+{%- endmacro -%}
+{{ update() }}

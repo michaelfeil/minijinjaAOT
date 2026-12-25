@@ -466,6 +466,12 @@ impl<'a> V<'a> {
             Self::Accum(a) => a.values.borrow()[..a.len].get(index).cloned(),
             Self::Pair(s) => s.get(index).cloned(),
             Self::Json(Json::Array(s)) => s.get(index).map(Self::json),
+            // Projections often inspect the first part of either a message
+            // array or a string. Borrow exactly one Unicode scalar.
+            Self::Text(s) => {
+                let (start, ch) = s.char_indices().nth(index)?;
+                Some(Self::Text(&s[start..start + ch.len_utf8()]))
+            }
             _ => Some(Self::owned(self.as_str()?.chars().nth(index)?.to_string())),
         }
     }
@@ -944,6 +950,17 @@ impl<'a> V<'a> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn borrowed_string_indices_use_unicode_scalar_positions() {
+        let text = super::V::text("aé🌏");
+        assert!(matches!(text.at(1), Some(super::V::Text("é"))));
+        assert!(matches!(
+            text.item(&super::V::Int(-1)),
+            Some(super::V::Text("🌏"))
+        ));
+        assert!(text.at(3).is_none());
+    }
+
     use super::*;
     use minijinja::{Environment, value::Serde};
     use serde_json::json;

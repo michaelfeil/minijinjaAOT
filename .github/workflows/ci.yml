@@ -16,3 +16,13 @@ jobs:
       - run: cargo test --locked --workspace
       - run: cargo run --locked --release --example chat
       - run: cargo run --locked --release --bin mjaot -- run validation/templates/chat.j2 examples/chat.json --strict-native
+      - run: cargo run --locked --release --example load
+      - name: Check reflection and startup compilation
+        run: |
+          cli=target/release/mjaot
+          template=validation/templates/chat.j2
+          "$cli" reflect "$template" | jq -e '.macros.display == ["value"]'
+          "$cli" prepare "$template"
+          printf '%s\n' '{"messages":[],"generate":true}' 'broken' '{"messages":[]}' |
+            "$cli" serve "$template" --strict-native |
+            jq -se '. == [{"output":"[assistant]","backend":"native"},{"error":"invalid JSON context"},{"output":"","backend":"native"}]'

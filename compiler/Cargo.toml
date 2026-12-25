@@ -8,3 +8,5 @@ publish = false
 [dependencies]
 minijinja = { version = "=3.1.0", features = ["unstable_machinery", "preserve_order", "loop_controls", "adjacent_loop_items", "fuel", "json", "urlencode", "serde"] }
 minijinja-contrib = { version = "=3.1.0", features = ["pycompat"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

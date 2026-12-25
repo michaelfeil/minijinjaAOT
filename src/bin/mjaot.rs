@@ -17,6 +17,9 @@ mjaot — compile a MiniJinja template to a Rust module
 USAGE
   mjaot compile TEMPLATE [-o FILE]
   mjaot inspect TEMPLATE
+  mjaot reflect TEMPLATE
+  mjaot prepare TEMPLATE
+  mjaot serve TEMPLATE [--strict-native]
   mjaot run TEMPLATE CONTEXT.json [--strict-native]
   mjaot bench TEMPLATE CONTEXT.json [--iterations N] [--strict-native]
 
@@ -25,20 +28,26 @@ OPTIONS
   --trim-blocks              Remove the first newline following a block
   --lstrip-blocks            Strip indentation before a block
   --keep-trailing-newline    Retain the final newline of the template
-  --strict-native            Reject renders that fall back to the VM
+  --strict-native            Require verified native output
   --iterations N             Benchmark rounds (default 100)
   -h, --help                 Show this help
   -V, --version              Show the compiler version
 
 Use - for a template or JSON context on stdin. Use -- before unusual filenames.
-Run and bench require Cargo and a local checkout. They cache generated Rust
-and release artifacts under target/mjaot. MJAOT_CACHE_DIR overrides that
-cache directory. Use a private, trusted directory. Context data is never cached.";
+Reflect prints JSON metadata without generating Rust or executing the template.
+Prepare warms the build cache. Serve reads one JSON context per stdin line
+(max 16 MiB) and flushes one JSON reply per line. Serve needs a template file.
+Prepare, serve, run and bench require Cargo and a local checkout. They cache
+generated Rust and release artifacts under target/mjaot. MJAOT_CACHE_DIR
+overrides that directory. Use a private, trusted cache. Contexts are not cached.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Compile,
     Inspect,
+    Reflect,
+    Prepare,
+    Serve,
     Run,
     Bench,
 }
@@ -57,6 +66,9 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Args>> {
     let mode = match args.next().as_deref().and_then(|s| s.to_str()) {
         Some("compile") => Mode::Compile,
         Some("inspect") => Mode::Inspect,
+        Some("reflect") => Mode::Reflect,
+        Some("prepare") => Mode::Prepare,
+        Some("serve") => Mode::Serve,
         Some("run") => Mode::Run,
         Some("bench") => Mode::Bench,
         Some("--help" | "-h") => {
@@ -67,14 +79,18 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Args>> {
             println!("mjaot {}", env!("CARGO_PKG_VERSION"));
             return Ok(None);
         }
-        _ => return Err("expected compile, inspect, run or bench (see mjaot --help)".into()),
+        _ => {
+            return Err(
+                "expected compile, inspect, reflect, prepare, serve, run or bench (see mjaot --help)".into(),
+            );
+        }
     };
     let mut options = Options::default();
     let mut files = vec![];
     let mut output = None;
     let mut strict = false;
     let mut iterations = 100;
-    let execute = matches!(mode, Mode::Run | Mode::Bench);
+    let context_arg = matches!(mode, Mode::Run | Mode::Bench);
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("-h" | "--help") => {
@@ -88,7 +104,7 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Args>> {
             Some("--trim-blocks") => options.trim_blocks = true,
             Some("--lstrip-blocks") => options.lstrip_blocks = true,
             Some("--keep-trailing-newline") => options.keep_trailing_newline = true,
-            Some("--strict-native") if execute => strict = true,
+            Some("--strict-native") if context_arg || mode == Mode::Serve => strict = true,
             Some("-o" | "--output") if mode == Mode::Compile && output.is_none() => {
                 output = Some(PathBuf::from(args.next().ok_or("missing output file")?));
             }
@@ -105,16 +121,19 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Args>> {
             _ => files.push(PathBuf::from(arg)),
         }
     }
-    if files.len() != 1 + usize::from(execute) {
-        return Err(if execute {
+    if files.len() != 1 + usize::from(context_arg) {
+        return Err(if context_arg {
             "expected TEMPLATE CONTEXT.json"
         } else {
             "expected TEMPLATE"
         }
         .into());
     }
-    if execute && files.iter().all(|p| p == Path::new("-")) {
+    if context_arg && files.iter().all(|p| p == Path::new("-")) {
         return Err("template and context cannot both come from stdin".into());
+    }
+    if mode == Mode::Serve && files[0] == Path::new("-") {
+        return Err("serve needs a template file because stdin carries contexts".into());
     }
     let mut files = files.into_iter();
     Ok(Some(Args {
@@ -144,46 +163,66 @@ fn run() -> Result<()> {
     };
     let source = read_template(&args.template)?;
     let start = Instant::now();
-    let artifact = compile(&source, args.options)
-        .map_err(|e| format!("{}: {e:#}", args.template.display()))?;
+    let diagnostic =
+        |e: minijinja_aot::minijinja::Error| format!("{}: {e:#}", args.template.display());
+    let artifact = || compile(&source, args.options).map_err(diagnostic);
     match args.mode {
-        Mode::Inspect => println!("{}", artifact.report),
-        Mode::Compile => match args.output.as_deref() {
-            Some(path) if path != Path::new("-") => {
-                if path.exists()
-                    && args.template != Path::new("-")
-                    && path.canonicalize()? == args.template.canonicalize()?
-                {
-                    return Err("output would overwrite the input template".into());
+        Mode::Reflect => {
+            let metadata = minijinja_aot::reflect(&source, args.options).map_err(diagnostic)?;
+            println!("{}", serde_json::to_string_pretty(&metadata)?);
+        }
+        Mode::Inspect => println!("{}", artifact()?.report),
+        Mode::Compile => {
+            let artifact = artifact()?;
+            match args.output.as_deref() {
+                Some(path) if path != Path::new("-") => {
+                    if path.exists()
+                        && args.template != Path::new("-")
+                        && path.canonicalize()? == args.template.canonicalize()?
+                    {
+                        return Err("output would overwrite the input template".into());
+                    }
+                    fs::write(path, artifact.rust)
+                        .map_err(|e| format!("{}: {e}", path.display()))?;
                 }
-                fs::write(path, artifact.rust).map_err(|e| format!("{}: {e}", path.display()))?;
+                _ => io::stdout().write_all(artifact.rust.as_bytes())?,
             }
-            _ => io::stdout().write_all(artifact.rust.as_bytes())?,
-        },
-        Mode::Run | Mode::Bench => {
-            let input = args.context.as_deref().unwrap();
-            let stdin = if input == Path::new("-") {
-                Stdio::inherit()
-            } else {
-                File::open(input)
-                    .map_err(|e| format!("{}: {e}", input.display()))?
-                    .into()
+        }
+        Mode::Prepare => {
+            let (_path, _lock) = build_runner(&artifact()?.rust)?;
+            println!(
+                "Prepared renderer in {:.3} ms",
+                start.elapsed().as_secs_f64() * 1000.
+            );
+        }
+        Mode::Run | Mode::Bench | Mode::Serve => {
+            let stdin = match args.context.as_deref() {
+                Some(path) if path != Path::new("-") => File::open(path)
+                    .map_err(|e| format!("{}: {e}", path.display()))?
+                    .into(),
+                _ => Stdio::inherit(),
             };
-            let (binary, _lock) = build_runner(&artifact.rust)?;
-            let rounds = if args.mode == Mode::Bench {
-                println!(
-                    "Build (including Cargo cache checks) {:.3} ms",
-                    start.elapsed().as_secs_f64() * 1000.
-                );
-                args.iterations
-            } else {
-                0
+            let (binary, lock) = build_runner(&artifact()?.rust)?;
+            let mode = match args.mode {
+                Mode::Serve => "serve".to_owned(),
+                Mode::Bench => {
+                    println!(
+                        "Build (including Cargo cache checks) {:.3} ms",
+                        start.elapsed().as_secs_f64() * 1000.
+                    );
+                    args.iterations.to_string()
+                }
+                _ => "run".to_owned(),
             };
-            let status = Command::new(binary)
-                .arg(rounds.to_string())
+            let mut child = Command::new(binary)
+                .arg(mode)
                 .arg(args.strict.to_string())
                 .stdin(stdin)
-                .status()?;
+                .spawn()?;
+            // The child has loaded its executable, which embeds the entire
+            // template. An idle server must not block other cache users.
+            drop(lock);
+            let status = child.wait()?;
             if !status.success() {
                 return Err(format!("renderer exited with {status}").into());
             }
@@ -257,7 +296,7 @@ fn build_runner(rust: &str) -> Result<(PathBuf, File)> {
     directory(&cache)?;
     let cache = cache.canonicalize()?;
     // The hash only selects a cache slot. Check exact bytes under a lock
-    // and keep the lock through execution, even if two keys collide.
+    // and keep the lock through spawn, even if two keys collide.
     let mut hash = DefaultHasher::new();
     rust.hash(&mut hash);
     let name = format!("mjaot-{:016x}", hash.finish());
@@ -338,72 +377,11 @@ minijinja-aot = {{ path = {quoted} }}
 }
 
 // Template paths, JSON and CLI arguments never enter Rust source strings.
-const RUNNER: &str = r#"
-use minijinja_aot::{serde_json, Backend, Rendered, minijinja::{Value, value::Serde}};
-use std::io::{self, Write};
-use std::time::Instant;
+const RUNNER: &str = include_str!("mjaot/runner.rs");
 
-mod generated { include!("generated.rs"); }
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let rounds = std::env::args().nth(1).unwrap().parse::<usize>()?;
-    let strict = std::env::args().nth(2).unwrap() == "true";
-    let context = serde_json::from_reader(io::stdin().lock())
-        .map_err(|e| format!("invalid JSON context: {e}"))?;
-    let template = generated::template();
-    let rendered = if strict {
-        let output = template.native_checked(&context)
-            .map_err(|line|format!("strict native render would fall back to the VM near line {line}"))?;
-        Rendered { output, backend: Backend::Native }
-    } else {
-        template.render_traced(&context)?
-    };
-    if rounds == 0 {
-        io::stdout().write_all(rendered.output.as_bytes())?;
-        return Ok(());
-    }
-
-    // Warm each path and check the exact rendered bytes outside the clock.
-    let prepared = Value::from(Serde(&context));
-    let reference = template.render_vm(&context)?;
-    if rendered.output != reference || template.render_vm_value(prepared.clone())? != reference {
-        return Err("generated and VM outputs differ".into());
-    }
-    let mut samples = [Vec::new(), Vec::new(), Vec::new()];
-    for times in &mut samples {
-        times.try_reserve_exact(rounds)?;
-    }
-    for i in 0..rounds {
-        // Rotate ordering to spread cache and frequency effects across paths.
-        for j in [i % 3, (i + 1) % 3, (i + 2) % 3] {
-            let start = Instant::now();
-            let text = match j {
-                0 => template.render(&context)?,
-                1 => template.render_vm_value(prepared.clone())?,
-                _ => template.render_vm(&context)?,
-            };
-            samples[j].push(start.elapsed().as_nanos());
-            if text != reference {
-                return Err("output changed during benchmarking".into());
-            }
-        }
-    }
-    println!("Backend {:?}, {} bytes, {} rounds, matching output",
-        rendered.backend, reference.len(), rounds);
-    let [aot, vm, json] = samples.map(|mut times| {
-        times.sort_unstable();
-        (times[rounds / 2], times[rounds - rounds / 20 - 1])
-    });
-    println!("Generated           p50 {:>10} ns   p95 {:>10} ns", aot.0, aot.1);
-    println!("VM prepared values  p50 {:>10} ns   p95 {:>10} ns", vm.0, vm.1);
-    println!("VM with conversion  p50 {:>10} ns   p95 {:>10} ns", json.0, json.1);
-    if aot.0 > 0 {
-        println!("Median VM/generated ratios   prepared {:.2}x, with conversion {:.2}x",
-            vm.0 as f64 / aot.0 as f64, json.0 as f64 / aot.0 as f64);
-    }
-    Ok(())
-}
-"#;
+#[cfg(test)]
+#[path = "mjaot/runner.rs"]
+mod runner;
 
 #[cfg(test)]
 mod tests {
@@ -426,6 +404,37 @@ mod tests {
     }
 
     #[test]
+    fn reflect_from_stdin_with_whitespace_options() {
+        let a = args("reflect - --lstrip-blocks --trim-blocks --keep-trailing-newline").unwrap();
+        assert_eq!(a.mode, Mode::Reflect);
+        assert_eq!(a.template, Path::new("-"));
+        assert!(
+            a.options.lstrip_blocks && a.options.trim_blocks && a.options.keep_trailing_newline
+        );
+    }
+
+    #[test]
+    fn benchmark_prints_checked_cost_even_on_fallback() {
+        for (t, native) in [
+            (minijinja_aot::template!("{{ x }}"), true),
+            (
+                minijinja_aot::template!("{% autoescape 'html' %}{{ x }}{% endautoescape %}"),
+                false,
+            ),
+        ] {
+            let ctx = serde_json::json!({"x":"<"});
+            let mut out = Vec::new();
+            runner::benchmark(t, &ctx, t.render_traced(&ctx).unwrap(), 5, &mut out).unwrap();
+            let text = String::from_utf8(out).unwrap();
+            assert!(text.contains("Checked render"));
+            assert!(text.contains("VM prepared values"));
+            assert!(text.contains("VM with conversion"));
+            assert_eq!(text.contains("VM/native-only ratios"), native);
+            assert_eq!(text.contains("skipped"), !native);
+        }
+    }
+
+    #[test]
     fn benchmark_from_stdin() {
         let b = args("bench t - --strict-native --iterations 3").unwrap();
         assert_eq!(b.mode, Mode::Bench);
@@ -435,10 +444,103 @@ mod tests {
     }
 
     #[test]
+    fn runtime_modes() {
+        let p = args("prepare - --trim-blocks").unwrap();
+        assert_eq!(p.mode, Mode::Prepare);
+        assert!(p.options.trim_blocks);
+        let s = args("serve t --strict-native").unwrap();
+        assert_eq!(s.mode, Mode::Serve);
+        assert!(s.strict && s.context.is_none());
+    }
+
+    fn replies(
+        template: &minijinja_aot::Template,
+        strict: bool,
+        input: &[u8],
+        limit: usize,
+    ) -> Vec<serde_json::Value> {
+        let mut out = Vec::new();
+        // Small buffers force records to span many fill_buf calls.
+        let input = io::BufReader::with_capacity(3, input);
+        runner::serve(template, strict, input, &mut out, limit).unwrap();
+        String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn serve_handles_bad_records_and_unterminated_last_line() {
+        let t = minijinja_aot::template!("{{ x }}");
+        let records = replies(
+            t,
+            true,
+            b"{\"x\":42}\n\xff\n\n12345678901234567890\n{\"x\":43}",
+            8,
+        );
+        assert_eq!(records.len(), 5);
+        assert_eq!(
+            records[0],
+            serde_json::json!({"output":"42","backend":"native"})
+        );
+        for record in &records[1..4] {
+            assert_eq!(record.as_object().unwrap().len(), 1);
+            assert!(record["error"].is_string());
+        }
+        assert_eq!(
+            records[4],
+            serde_json::json!({"output":"43","backend":"native"})
+        );
+    }
+
+    #[test]
+    fn serve_keeps_failed_renders_private_and_stream_alive() {
+        let t = minijinja_aot::template!("{{ x }}{% if fail %}{{ missing.child }}{% endif %}");
+        let records = replies(
+            t,
+            true,
+            b"{\"x\":\"PRIVATE\",\"fail\":true}\n{\"x\":\"a\\nb\"}\n",
+            128,
+        );
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0], serde_json::json!({"error":"render failed"}));
+        assert_eq!(records[1]["output"], "a\nb");
+    }
+
+    #[test]
+    fn serve_blocks_strict_fallback_and_mismatches() {
+        let t = minijinja_aot::template!("{% autoescape 'html' %}{{ x }}{% endautoescape %}");
+        let input = br#"{"x":"<"}"#;
+        assert_eq!(
+            replies(t, false, input, 64)[0],
+            serde_json::json!({"output":"&lt;","backend":"fallback"})
+        );
+        assert!(replies(t, true, input, 64)[0]["error"].is_string());
+        let mismatch = minijinja_aot::Template::new("reference", Options::default(), |_, _| {
+            Some("candidate".into())
+        });
+        let records = replies(&mismatch, true, b"{}\n{}", 64);
+        assert_eq!(records.len(), 2);
+        for record in records {
+            assert_eq!(record, serde_json::json!({"error":"render failed"}));
+        }
+    }
+
+    #[test]
     fn invalid_options_fail_early() {
         for s in [
             "",
             "run - -",
+            "reflect",
+            "reflect t c",
+            "reflect t --strict-native",
+            "reflect t -o file",
+            "prepare t c",
+            "prepare t --strict-native",
+            "serve -",
+            "serve t c",
+            "serve t --iterations 3",
             "compile t -o",
             "compile t --strict-native",
             "inspect t -o file",

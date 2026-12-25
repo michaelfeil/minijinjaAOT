@@ -203,6 +203,9 @@ impl<'t, 's> Compiler<'t, 's> {
         }
         if let Some(&(id, m)) = self.macros.get(name) {
             self.macro_calls += 1;
+            // Evaluate in source order before binding keyword slots. A macro
+            // argument may update a namespace read by the next argument.
+            let mut evaluate = String::new();
             let mut values = vec![None; m.args.len()];
             for (pos, arg) in c.args.iter().enumerate() {
                 let (idx, e) = match arg {
@@ -222,7 +225,9 @@ impl<'t, 's> Compiler<'t, 's> {
                 if idx >= values.len() || values[idx].is_some() {
                     return self.guard("invalid macro arity");
                 }
-                values[idx] = Some(self.expr(e, s));
+                let slot = format!("arg{pos}");
+                evaluate += &format!("let {slot}={};", self.expr(e, s));
+                values[idx] = Some(slot);
             }
             let values = values
                 .into_iter()
@@ -230,7 +235,7 @@ impl<'t, 's> Compiler<'t, 's> {
                 .collect::<Vec<_>>()
                 .join(",");
             return format!(
-                "{{if !active[{id}]{{return None;}} macro{id}(ctx,at,&g[..],&active[..],depth+1,[{values}])?}}"
+                "{{if !active[{id}]{{return None;}} {evaluate} macro{id}(ctx,at,&g[..],&active[..],depth+1,[{values}])?}}"
             );
         }
         let code = match name {

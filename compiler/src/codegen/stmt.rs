@@ -156,6 +156,7 @@ impl<'t, 's> Compiler<'t, 's> {
     fn assign(&mut self, target: &Expr<'s>, value: &str, s: &Scope<'s>) -> String {
         match target {
             Expr::Var(v) => match s.locals.get(v.id).or_else(|| self.globals.get(v.id)) {
+                Some(slot) if s.maybe_unbound.contains(v.id) => format!("{slot}=Some({value});"),
                 Some(slot) => format!("{slot}={value};"),
                 None => "return None;".into(),
             },
@@ -191,6 +192,13 @@ impl<'t, 's> Compiler<'t, 's> {
             ..Scope::default()
         };
         let count = m.args.len();
+        if !m.defaults.is_empty() {
+            for arg in &m.args {
+                if let Expr::Var(v) = arg {
+                    scope.pending_args.insert(v.id);
+                }
+            }
+        }
         let mut setup = String::new();
         for (i, arg) in m.args.iter().enumerate().rev() {
             let Expr::Var(v) = arg else { unreachable!() };
@@ -198,6 +206,7 @@ impl<'t, 's> Compiler<'t, 's> {
                 let default = self.expr(&m.defaults[idx], &scope);
                 setup += &format!("if args[{i}].is_undefined(){{args[{i}]={default};}}\n");
             }
+            scope.pending_args.remove(v.id);
             scope.locals.insert(v.id, format!("args[{i}]"));
         }
         if identity(m) {
@@ -260,6 +269,7 @@ impl<'t, 's> Compiler<'t, 's> {
         for &name in &names {
             let slot = format!("v{}", self.id());
             binding += &format!("let mut {slot}:V<'_>;");
+            sub.maybe_unbound.remove(name);
             sub.locals.insert(name, slot);
         }
         binding += &self.assign(&f.target, &format!("seq{id}.at(i{id})?"), &sub);

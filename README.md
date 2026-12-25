@@ -1,53 +1,93 @@
 # minijinjaAOT
 
-Compile a trusted MiniJinja template into a Rust function. Rust handles loops, branches, local variables and macro calls. The renderer borrows the JSON input and writes directly into a string. There is no model registry or template hash allowlist.
+Compile trusted MiniJinja templates into Rust at build time or when loading a model. Inspect templates without running them. For sources that arrive with a request, use the bounded MiniJinja VM.
 
-**Experimental.** The compiler targets MiniJinja 3.1.0, text output, lenient undefined handling, ordered JSON and Python-compatible methods. It keeps the original source for a cached MiniJinja fallback. Differential tests cover common patterns. Universal parity is unproven.
+**Experimental.** Checked rendering returns MiniJinja's bytes or error on every request. It also runs the generated candidate on successful renders, so this mode costs more than the VM alone. Native-only timings measure the optimization opportunity. They do not describe the default renderer.
+
+This project targets MiniJinja 3.1.0 with text output, lenient undefined handling, ordered JSON and Python-compatible methods. The VM covers syntax outside the native subset. Python Jinja extensions, custom loaders and model-specific functions can require additional integration.
 
 ## Try it
 
 Use stable Rust 1.89 or newer and Cargo. From a checkout run
 
 ```sh
-cargo run --release --example chat
-cargo build --release --bin mjaot
-target/release/mjaot inspect validation/templates/ordered.j2
-target/release/mjaot run validation/templates/chat.j2 examples/chat.json --strict-native
-target/release/mjaot bench validation/templates/chat.j2 examples/chat.json --iterations 100
+cargo run --locked --release --example chat
+cargo run --locked --release --example load
+cargo build --locked --release --bin mjaot
+cli=target/release/mjaot
+template=validation/templates/chat.j2
+"$cli" reflect "$template"
+"$cli" inspect "$template"
+"$cli" run "$template" examples/chat.json --strict-native
+"$cli" bench "$template" examples/chat.json --iterations 100
 ```
 
-The example renders a multimodal chat and checks the output against the VM. The CLI accepts `-` for JSON from stdin. Its first run builds a release binary with Cargo. Subsequent runs reuse a private build cache under `target/mjaot`. Use `MJAOT_CACHE_DIR` to choose another trusted directory. Keep the checkout and toolchain available for CLI builds. Applications using the macros below need neither Cargo nor the original files at runtime.
+## Reflection and execution
 
-## Embed a renderer
+| When the source becomes known | API | What happens |
+| --- | --- | --- |
+| Application build | `template!`, `template_file!`, `compile` | Generate Rust and embed reflection metadata. Deployed applications need no Cargo or template files. |
+| Model startup, prebuilt source | `Registry::load_trusted` | Check exact source bytes and all whitespace flags against registered templates. A miss uses the bounded VM. |
+| Model startup, new trusted source | `mjaot prepare`, `mjaot serve` | Build and cache a Rust executable locally. Reuse one process across JSON Lines requests. |
+| External or changing source | `Registry::load`, `Registry::load_bundle` | Parse, reflect and retain a VM template. Enforce input, output and fuel limits even for a registered source. |
 
-Add the checkout as a dependency with `cargo add --path ../minijinjaAOT`. Keep the dependency name `minijinja-aot`. Compile literals or files relative to the application's Cargo manifest.
+### Inspect without rendering
+
+`reflect(source, options)?` returns the metadata for an in-memory string. The CLI's `reflect` command prints it as JSON without emitting Rust. `inspect` additionally reports generated optimizations and possible VM guards. At build time, use `compile(source, options)?.reflection`. At runtime, `template.reflection()?` decodes the embedded metadata once. `loaded.reflection()` exposes metadata on either route.
+
+The report includes undeclared variables and dotted paths from MiniJinja, syntactic name references including locals, macros and their parameters, filters, tests, functions, methods, blocks and named dependencies. It flags computed callees and dependencies. Reflection sees branches that may never execute. Computed keys, runtime types, helper behavior and the contents of other templates cannot be inferred in general. Treat this as inspection data. Never use it to authorize access or remove request fields.
+
+### Embed a renderer
+
+Add the checkout as a dependency with `cargo add --path ../minijinjaAOT`. Keep the dependency name `minijinja-aot`. Files in `template_file!` are relative to the application's Cargo manifest.
 
 ```rust
-use minijinja_aot::{template, template_file, serde_json::json};
+use minijinja_aot::{Options, Registry, Route, template, serde_json::json};
 
 let greeting = template!("Hello {{ name|trim }}!");
+assert!(greeting.reflection()?.filters.contains("trim"));
 let data = json!({"name": "  Ada  "});
 assert_eq!(greeting.render(&data)?, "Hello Ada!");
 
-let chat = template_file!("templates/chat.j2", trim_blocks = true, lstrip_blocks = true);
-let input = json!({"messages": [{"role": "user", "content": "Hello"}]});
-let result = chat.render_verified(&input)?;
-println!("{:?} {}", result.backend, result.output);
+let mut registry = Registry::default();
+registry.register(greeting)?;
+let source = "Hello {{ name|trim }}!";
+let known = registry.load_trusted(source, Options::default())?;
+assert_eq!(known.route(), Route::CheckedAot);
+let external = registry.load(source, Options::default())?;
+assert_eq!(external.route(), Route::BoundedVm);
+assert_eq!(external.render_json(br#"{"name":"Ada"}"#)?.output, "Hello Ada!");
 ```
 
-Each macro returns a shared `&'static Template`. Cargo tracks changes to included files. See [the executable example](examples/chat.rs) and [integration tests](tests/integration.rs).
+Both macros return a shared `&'static Template`. Cargo tracks changes to included files. See [the startup example](examples/load.rs) and [integration tests](tests/integration.rs). A registry entry must use the default environment. Render explicitly configured templates through their own handles so source matching cannot silently change helpers or dependencies.
+
+### Compile at model startup
+
+```sh
+target/release/mjaot prepare validation/templates/chat.j2
+printf '%s\n' '{"messages":[],"generate":true}' '{"messages":[]}' |
+  target/release/mjaot serve validation/templates/chat.j2 --strict-native
+```
+
+`prepare` warms the cache. `serve` performs the same build check, starts the generated binary once and reads one JSON context per line. Each response has `output` and `backend`, or a generic `error`. Bad records and lines above 16 MiB fail individually. `--strict-native` requires a matching native result, including on every request to `serve`. Restart with the new file to deploy a template change. No request can select source or trigger compilation over this protocol.
+
+This is ahead-of-request compilation. Cargo builds in release mode offline, so install dependencies first with the workspace build above. Keep the checkout and toolchain available. The private cache under `target/mjaot` holds source and executable code. Set `MJAOT_CACHE_DIR` to choose another trusted directory. Cache slots use a hash internally and compare the generated source bytes under a lock. Applications do not need to maintain a list of hashes.
+
+### Checked rendering
+
+The VM runs first. An error stops rendering before any generated code runs. On success, the candidate writes to a separate buffer. A guard discards that buffer for one request. A mismatch or caught native panic quarantines that renderer instance, so future checked renders skip the candidate. A concurrent check already in progress may still finish. No native prefix or differing output is returned by the checked APIs.
 
 | Method | Behavior |
 | --- | --- |
-| `render` | Native output when possible, VM replay otherwise |
-| `render_traced` | Includes the selected backend |
-| `native_checked` | No replay. Returns the last template line reached on a guard failure, or 0 before the first statement |
-| `try_native` | Native-only convenience API returning an option |
-| `render_verified` | Runs the reference engine and checks native bytes. Reports the first differing offset without printing the prompt |
+| `render` | Return the reference bytes or reference error |
+| `render_audited` | Also report match, guard line, first differing byte offset, panic or quarantine |
+| `render_traced` | `Backend::Native` means the candidate matched. Other successful renders report `Fallback`. |
+| `render_verified` | Reject mismatch, panic and quarantine. Ordinary guard fallback remains valid. |
 | `render_vm`, `render_vm_value` | Reference rendering from JSON or preconverted values |
-| `render_with_fuel` | Uses MiniJinja for exact fuel enforcement |
-| `with_function` | Registers a pure positional helper on an isolated renderer for both paths |
-| `with_template` | Registers an explicit source for VM includes, imports or inheritance |
+| `render_with_fuel` | VM only, with MiniJinja fuel accounting |
+| `try_native`, `native_checked` | **Unverified diagnostics.** Bypass VM comparison, quarantine and fuel. The latter reports the last statement line on a guard failure, or zero before the first statement. |
+| `with_function` | Register a pure positional helper on an isolated renderer for both paths |
+| `with_template` | Register a named source for VM includes, imports or inheritance |
 
 ### Build scripts and emitted Rust
 
@@ -73,26 +113,27 @@ The compiler validates the template against MiniJinja, then lowers its parsed sy
 | A loop's whole body depends on an external flag | Stop when the guard becomes false. Integer ranges stay lazy |
 | `ns.rows = ns.rows + [row]` | Append in place while unaliased. Copy when an earlier snapshot is still live |
 
-The index is local to the outer loop. For N probes, M records and K matches over the same array it costs expected O(N + M + K) time and O(M) extra space. The compiler checks the shape of the loop. The runtime checks the source array, immutable probe object and string keys. Unsupported shapes use ordinary loops or VM replay.
+The index is local to the outer loop. For N probes, M records and K matches over the same array it costs expected O(N + M + K) time and O(M) extra space. The compiler checks the shape of the loop. The runtime checks the source array, immutable probe object and string keys. Unsupported shapes use ordinary loops or a VM guard.
 
 ### Boundaries
 
-* A guard can fail after part of the output has been written. The renderer discards all local state and renders the whole template again. A late fallback can cost more than calling the VM directly. Use `--strict-native` or `native_checked` to detect it. The static report lists potential guards. Runtime types determine actual coverage.
-* Autoescaping blocks, template inheritance, dynamic expansion, some numeric operations, recursive loops, unknown methods and unsupported value shapes can require the VM. Missing functions remain errors until registered. There is no implicit template loader. Keep helpers deterministic and side-effect free because replay may execute them again.
-* Use trusted template source and trusted build directories. Native execution has no instruction or output budget. Use `render_with_fuel` when you need the VM's limits. Input size and memory limits remain the caller's responsibility. The CLI caches generated source and binaries containing the template, never request JSON.
-* For deployment, exercise representative valid and invalid requests against `render_verified`, compare errors, and measure fallback rates. A successful parity suite applies to its inputs and environment.
+* Only compile trusted source. Use private build directories and trusted dependencies. Native execution and the reference pass of a checked render have no fuel or output limit. A subprocess alone does not isolate a malicious template.
+* For external inputs, prefer `Registry::load` plus `Loaded::render_json`. The defaults allow 1 MiB of template source, 16 MiB of JSON, 16 MiB of final output and 13 million units of VM fuel. Configure them with `Limits`. `load_bundle(source, options, &[("row", row_source)])` supports up to 128 named dependencies by default, charging names and sources against the aggregate byte limit. Templates can read all the data and dependencies in their own bundle. There is no filesystem loader.
+* These budgets leave parsing, intermediate allocations, recursion, CPU time and process failures outside their guarantees. Apply process isolation and external resource limits for adversarial workloads. A native unwind can still invoke the host panic hook. Aborts and exhaustion cannot be recovered by the comparison.
+* Keep helpers deterministic and side-effect free. Both paths may call them. Missing functions remain errors. Autoescaping blocks, inheritance, recursive loops, some numeric operations and unsupported value shapes can require the VM.
+* Compare representative valid and invalid requests in your own environment. The corpus is evidence for specific templates and inputs. It cannot prove universal native parity.
 
 ## Measurements
 
-On a local arm64 Mac, the release benchmark produced these medians with the [included synthetic fixtures](validation/). The reference uses an already compiled VM template and preconverted values. The native renderer borrows JSON. Both allocate their output. These are isolated renders, excluding tokenization, compilation and network overhead.
+Release medians on an arm64 Mac with the [synthetic fixtures](validation/). Each path allocates its output. The prepared VM receives preconverted values. The VM from JSON and checked render both include conversion. Native-only rendering borrows JSON and bypasses the comparison. Timings exclude compilation, JSON text parsing, tokenization and network overhead.
 
-| Workload | Prepared VM | Native | Median paired speedup |
-| --- | ---: | ---: | ---: |
-| 8,001 chat messages | 5.52 ms | 1.19 ms | 4.62× |
-| One 2 MB message | 153 µs | 83 µs | 1.88× |
-| 128 single-call turns | 127 µs | 73 µs | 1.74× |
-| One turn with 128 reversed results | 2.20 ms | 61 µs | 36.10× |
-| Normalize 256 messages | 830 µs | 109 µs | 7.62× |
+| Workload | Prepared VM | VM from JSON | Native only | Checked default |
+| --- | ---: | ---: | ---: | ---: |
+| 8,001 chat messages | 5.33 ms | 6.87 ms | 1.17 ms | 8.13 ms |
+| One 2 MB message | 155 µs | 190 µs | 80 µs | 322 µs |
+| 128 single-call turns | 127 µs | 211 µs | 72 µs | 285 µs |
+| One turn with 128 reversed results | 2.26 ms | 2.30 ms | 62 µs | 2.37 ms |
+| Normalize 256 messages | 830 µs | 885 µs | 110 µs | 1.00 ms |
 
 ```sh
 cargo test --locked --workspace

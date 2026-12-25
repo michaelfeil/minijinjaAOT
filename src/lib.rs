@@ -1,29 +1,63 @@
 //! Compile trusted MiniJinja templates into Rust modules at build time.
 //!
 //! Use [`compile`] in a build script, include the returned [`Artifact::rust`]
-//! in a module, and call its `template().render(&context)`. The speculative
-//! native path has no external side effects. An unsupported operation discards
-//! the partial output and replays the original template in a cached VM.
+//! in a module, and call its `template().render(&context)`. Checked renders use
+//! the reference engine first and never serve a differing native result.
+//! Only run generated code for trusted templates and pure helpers.
 #![forbid(unsafe_code)]
 
+mod registry;
 #[doc(hidden)]
 pub mod rt;
 mod value;
+pub use registry::{Limits, Loaded, Registry, Route};
 
 pub use minijinja;
 use minijinja::{Environment, Error, Value, value::Serde};
-pub use minijinja_aot_compiler::{Artifact, Options, Report, compile};
+pub use minijinja_aot_compiler::{Artifact, Options, Reflection, Report, compile, reflect};
 pub use minijinja_aot_macros::{template, template_file};
 pub use serde_json;
 use serde_json::Value as Json;
-use std::sync::OnceLock;
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
 
 /// A pure, deterministic positional function shared by native and VM code.
-/// It may run twice when a later operation falls back to the VM.
+/// Checked rendering can invoke helpers in both engines.
 pub type Helper = fn(&[Value]) -> Result<Value, Error>;
 type Native = fn(&Json, &rt::Trace<'_>) -> Option<String>;
 
-/// Which engine produced the returned output.
+/// Outcome of comparing generated code against MiniJinja. No input bytes
+/// or output fragments are retained in diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Audit {
+    Matched,
+    Guard { line: u16 },
+    Mismatch { byte: usize },
+    Panicked,
+    Quarantined,
+}
+
+#[derive(Debug)]
+pub struct Audited {
+    pub output: String,
+    pub audit: Audit,
+}
+impl Audited {
+    fn into_rendered(self) -> Rendered {
+        Rendered {
+            backend: if self.audit == Audit::Matched {
+                Backend::Native
+            } else {
+                Backend::Fallback
+            },
+            output: self.output,
+        }
+    }
+}
+
+/// Native means the candidate matched the complete reference result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Backend {
     Native,
@@ -37,7 +71,7 @@ pub struct Rendered {
 }
 
 /// A statically generated entry point. Shared safely across rendering threads.
-/// The fallback is only initialized if execution needs it.
+/// A discrepancy disables native checks for this instance until rebuilt.
 pub struct Template {
     source: &'static str,
     options: Options,
@@ -45,6 +79,9 @@ pub struct Template {
     dependencies: Vec<(&'static str, &'static str)>,
     helpers: Vec<(&'static str, Helper)>,
     vm: OnceLock<Environment<'static>>,
+    quarantined: AtomicBool,
+    reflection: OnceLock<Reflection>,
+    metadata: Option<&'static str>,
 }
 
 impl Template {
@@ -57,7 +94,22 @@ impl Template {
             helpers: Vec::new(),
             dependencies: Vec::new(),
             vm: OnceLock::new(),
+            quarantined: AtomicBool::new(false),
+            reflection: OnceLock::new(),
+            metadata: None,
         }
+    }
+
+    #[doc(hidden)]
+    pub const fn new_reflected(
+        source: &'static str,
+        options: Options,
+        native: Native,
+        metadata: &'static str,
+    ) -> Self {
+        let mut template = Self::new(source, options, native);
+        template.metadata = Some(metadata);
+        template
     }
 
     /// Return a separate renderer with an additional pure global function.
@@ -78,6 +130,7 @@ impl Template {
 
     fn fork(&self) -> Self {
         let mut renderer = Self::new(self.source, self.options, self.native);
+        renderer.metadata = self.metadata;
         renderer.helpers.clone_from(&self.helpers);
         renderer.dependencies.clone_from(&self.dependencies);
         renderer
@@ -109,39 +162,80 @@ impl Template {
         Ok(env)
     }
 
-    /// Check a render against the unoptimized engine. Useful during rollout.
-    /// Never expose prompt data in a mismatch report.
-    pub fn render_verified(&self, ctx: &Json) -> Result<Rendered, Error> {
-        let expected = self.render_vm(ctx)?;
-        if let Some(output) = self.try_native(ctx) {
-            if output != expected {
-                let offset = output
-                    .bytes()
-                    .zip(expected.bytes())
-                    .position(|(a, b)| a != b)
-                    .unwrap_or(output.len().min(expected.len()));
-                return Err(Error::new(
-                    minijinja::ErrorKind::InvalidOperation,
-                    format!("native output differs from MiniJinja at byte {offset}"),
-                ));
-            }
-            Ok(Rendered {
-                backend: Backend::Native,
+    /// Read build-time metadata once, without executing the template.
+    /// Older generated modules without metadata are analyzed on first use.
+    pub fn reflection(&self) -> Result<&Reflection, Error> {
+        if self.reflection.get().is_none() {
+            let metadata = match self.metadata {
+                Some(json) => serde_json::from_str(json).map_err(|_| {
+                    Error::new(
+                        minijinja::ErrorKind::InvalidOperation,
+                        "invalid embedded reflection",
+                    )
+                })?,
+                None => reflect(self.source, self.options)?,
+            };
+            let _ = self.reflection.set(metadata);
+        }
+        Ok(self.reflection.get().expect("reflection initialized"))
+    }
+
+    pub fn is_quarantined(&self) -> bool {
+        self.quarantined.load(Ordering::Acquire)
+    }
+
+    /// The reference result decides success, bytes and errors. If a candidate
+    /// diverges or unwinds, disable further speculative work on this instance.
+    /// This does not isolate a process abort, resource exhaustion or unsafe
+    /// host helper. For untrusted inputs use a bounded, VM-only renderer.
+    pub fn render_audited(&self, ctx: &Json) -> Result<Audited, Error> {
+        let output = self.render_vm(ctx)?;
+        if self.is_quarantined() {
+            return Ok(Audited {
                 output,
-            })
-        } else {
-            Ok(Rendered {
-                backend: Backend::Fallback,
-                output: expected,
-            })
+                audit: Audit::Quarantined,
+            });
+        }
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.native_checked(ctx)));
+        let audit = match result {
+            Ok(Ok(candidate)) if candidate == output => Audit::Matched,
+            Ok(Ok(candidate)) => {
+                let byte = candidate
+                    .bytes()
+                    .zip(output.bytes())
+                    .position(|(a, b)| a != b)
+                    .unwrap_or(output.len().min(candidate.len()));
+                Audit::Mismatch { byte }
+            }
+            Ok(Err(line)) => Audit::Guard { line },
+            Err(_) => Audit::Panicked,
+        };
+        if matches!(audit, Audit::Mismatch { .. } | Audit::Panicked) {
+            self.quarantined.store(true, Ordering::Release);
+        }
+        Ok(Audited { output, audit })
+    }
+
+    /// Fail loudly on a discrepancy for tests and rollout gates.
+    pub fn render_verified(&self, ctx: &Json) -> Result<Rendered, Error> {
+        let audited = self.render_audited(ctx)?;
+        match audited.audit {
+            Audit::Matched | Audit::Guard { .. } => Ok(audited.into_rendered()),
+            reason => Err(Error::new(
+                minijinja::ErrorKind::InvalidOperation,
+                format!("native verification failed: {reason:?}"),
+            )),
         }
     }
 
-    /// Attempt only native code. None means a guard requested the VM.
+    /// Unverified low-level benchmark path. Bypasses reference comparison,
+    /// quarantine and fuel. Never use as an output-parity check.
     pub fn try_native(&self, context: &Json) -> Option<String> {
         self.native_checked(context).ok()
     }
 
+    /// Only checks native guards, without VM comparison or quarantine.
     /// The error is the last statement entered before falling back (1-based).
     /// Zero means the input failed a guard before the first statement.
     pub fn native_checked(&self, context: &Json) -> Result<String, u16> {
@@ -157,17 +251,7 @@ impl Template {
     }
 
     pub fn render_traced(&self, context: &Json) -> Result<Rendered, Error> {
-        if let Some(output) = self.try_native(context) {
-            Ok(Rendered {
-                backend: Backend::Native,
-                output,
-            })
-        } else {
-            Ok(Rendered {
-                backend: Backend::Fallback,
-                output: self.render_vm(context)?,
-            })
-        }
+        Ok(self.render_audited(context)?.into_rendered())
     }
 
     /// Reference engine, including JSON conversion.

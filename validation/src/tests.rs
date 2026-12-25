@@ -35,8 +35,15 @@ templates!(
 /// Compare bytes on success and diagnostics on failure. Asserting Native for
 /// selected fixtures prevents falling back for every input from looking like a win.
 fn compare(t: &Template, ctx: &Value) -> Option<(Backend, String)> {
-    let aot = t.render_traced(ctx);
+    let aot = t.render_verified(ctx);
     let vm = t.render_vm(ctx);
+    if let Some(raw) = t.try_native(ctx) {
+        assert_eq!(
+            vm.as_ref().ok(),
+            Some(&raw),
+            "unverified native output for {ctx}"
+        );
+    }
     match (aot, vm) {
         (Ok(a), Ok(b)) => {
             assert_eq!(a.output, b, "context {ctx}, backend {:?}", a.backend);

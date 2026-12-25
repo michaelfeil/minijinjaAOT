@@ -104,6 +104,19 @@ impl RuntimeCompiler {
 }
 
 impl RuntimeTemplate {
+    /// Bind a pure, trusted helper only in the parent VM. Calling the helper
+    /// in generated code hits a guard. A custom environment is outside the
+    /// text plan's equivalence argument, so disable the plan for this handle.
+    pub fn with_function(
+        mut self,
+        name: &'static str,
+        helper: crate::Helper,
+    ) -> Result<Self, Error> {
+        self.vm = self.vm.with_function(name, helper)?;
+        self.plan = None;
+        Ok(self)
+    }
+
     pub fn reflection(&self) -> &Reflection {
         self.vm.reflection()
     }

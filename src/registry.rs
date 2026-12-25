@@ -167,6 +167,28 @@ impl Registry {
 }
 
 impl Loaded {
+    /// Register a host-supplied positional helper on an isolated VM. This is
+    /// available only for runtime sources, never shared static registrations.
+    /// The template can call it with arbitrary arguments. Expose only pure
+    /// functions you trust, as host code executes outside VM fuel accounting.
+    pub fn with_function(
+        mut self,
+        name: &'static str,
+        helper: crate::Helper,
+    ) -> Result<Self, Error> {
+        let Engine::Dynamic(entry) = &mut self.engine else {
+            return Err(invalid("shared registry entries cannot be customized"));
+        };
+        if entry.env.globals().any(|(key, _)| key == name) {
+            return Err(invalid("cannot replace a registered function"));
+        }
+        entry.env.add_function(
+            name,
+            move |args: minijinja::value::Rest<minijinja::Value>| helper(&args),
+        );
+        Ok(self)
+    }
+
     pub fn route(&self) -> Route {
         match self.engine {
             Engine::Known(_) => Route::CheckedAot,

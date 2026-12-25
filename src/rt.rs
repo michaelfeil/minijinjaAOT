@@ -91,6 +91,17 @@ pub fn sequence(v: V<'_>) -> Option<V<'_>> {
     }
 }
 
+/// A last-match scan skips earlier attribute reads. Slicing a JSON array
+/// produces a view, but a view can also hold mutable namespaces or undefined
+/// values. Check every element, including the prefix skipped by the scan.
+pub fn can_reverse_scan(seq: &V<'_>) -> bool {
+    match seq {
+        V::Json(Json::Array(_)) => true,
+        V::View(items) => items.iter().all(|v| matches!(v, V::Json(Json::Object(_)))),
+        _ => false,
+    }
+}
+
 pub struct Range {
     start: i64,
     step: i64,

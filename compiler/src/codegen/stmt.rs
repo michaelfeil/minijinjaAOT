@@ -127,9 +127,24 @@ impl<'t, 's> Compiler<'t, 's> {
         // A write-only target does not necessarily appear in a macro's
         // closure. Let the VM decide which non-local names it captured.
         if s.in_macro
-            && let Some((owner, _)) = field(&a.target)
+            && let Some((owner, key)) = field(&a.target)
             && !s.locals.contains_key(owner)
         {
+            // A read-modify-write explicitly captures the outer namespace
+            // through the RHS. Only allow a constant integer increment,
+            // so no call can rebind the destination during evaluation.
+            if self.globals.contains_key(owner)
+                && !matches!(owner, "loop" | "caller" | "self")
+                && let Expr::BinOp(op) = &a.expr
+                && matches!(op.op, BinOpKind::Add)
+                && field(&op.left) == Some((owner, key))
+                && let Expr::Const(c) = &op.right
+                && c.value.is_integer()
+            {
+                let value = self.expr(&a.expr, s);
+                let ns = self.read(owner, s);
+                return format!("{{let tmp={value};({ns}).assign({key:?},tmp)?;}}");
+            }
             self.guard("macro writes to external namespace");
             return "return None;".to_owned();
         }
@@ -294,8 +309,7 @@ impl<'t, 's> Compiler<'t, 's> {
             self.report.indexed_joins += 1;
         } else if reverse_scan(f) {
             self.report.reverse_scans += 1;
-            // A plain JSON array guarantees that skipped attribute reads are pure.
-            code += &format!("if !matches!(&seq{id},V::Json(Json::Array(_))){{return None;}}");
+            code += &format!("if !rt::can_reverse_scan(&seq{id}){{return None;}}");
             range = format!("({range}).rev()");
             stop = "break;";
         }

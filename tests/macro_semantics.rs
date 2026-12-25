@@ -102,3 +102,46 @@ fn implicit_macro_caller_cannot_resolve_to_a_context_field() {
     assert_eq!(top.backend, Backend::Native);
     assert_eq!(top.output, "private");
 }
+
+#[test]
+fn captured_namespace_increment_is_scoped_to_one_render() {
+    let t = template!(
+        "{% set counter=namespace(n=0) %}{% macro show(parts) %}{% for p in parts %}{% if p.image %}{% set counter.n=counter.n+1 %}{{counter.n}}{% endif %}{% endfor %}{% endmacro %}{{show(parts)}}:{{show(parts)}}:{{counter.n}}"
+    );
+    let ctx = json!({"parts":[{"image":true},{},{"image":true}],"counter":{"n":999}});
+    for _ in 0..2 {
+        let got = t.render_verified(&ctx).unwrap();
+        assert_eq!(got.backend, Backend::Native);
+        assert_eq!(got.output, "12:34:4");
+    }
+    let shadowed = template!(
+        "{% set k=namespace(n=1) %}{% macro bump() %}{% set k.n=k.n+2 %}{% endmacro %}{% for k in [namespace(n=99)] %}{{bump()}}{{k.n}}{% endfor %}:{{k.n}}"
+    );
+    assert_eq!(shadowed.render_verified(&ctx).unwrap().output, "99:3");
+}
+
+#[test]
+fn write_only_or_dynamic_macro_updates_stay_guarded() {
+    for t in [
+        template!(
+            "{% set k=namespace(n=1) %}{% macro bump() %}{% set k.n=2 %}{% endmacro %}{{bump()}}"
+        ),
+        template!(
+            "{% set k=namespace(n=1) %}{% macro bump(x) %}{% set k.n=k.n+x %}{% endmacro %}{{bump(2)}}"
+        ),
+        template!(
+            "{% set k=namespace(n=1) %}{% macro bump() %}{% set k.m=k.n+1 %}{% endmacro %}{{bump()}}"
+        ),
+    ] {
+        assert!(t.try_native(&json!({})).is_none());
+    }
+    let t = template!(
+        "{% set k=source %}{% macro bump() %}{% set k.n=k.n+1 %}{% endmacro %}{{bump()}}"
+    );
+    let ctx = json!({"source":{"n":1}});
+    assert!(t.try_native(&ctx).is_none());
+    assert_eq!(
+        t.render_direct(&ctx).unwrap_err().to_string(),
+        t.render_vm(&ctx).unwrap_err().to_string()
+    );
+}

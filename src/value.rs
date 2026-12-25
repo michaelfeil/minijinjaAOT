@@ -473,6 +473,9 @@ impl<'a> V<'a> {
             ("trim" | "lower" | "upper" | "last", _) if self.is_safe() => {
                 self.builtin_filter(name, args, &[])
             }
+            // JSON schemas can omit the type or use a list of types. These
+            // filters coerce values to text, unlike string methods.
+            ("upper" | "lower", []) if !self.is_string() => self.builtin_filter(name, args, &[]),
             ("default" | "d", [] | [_] | [_, _]) => {
                 let lax = if let Some(flag) = args.get(1) {
                     flag.truth()?

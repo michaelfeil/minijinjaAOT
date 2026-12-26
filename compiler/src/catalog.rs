@@ -1,6 +1,9 @@
 //! Compile a finite set of application-provided template sources into one module.
 
-use crate::{Options, compile};
+use crate::{
+    Options,
+    codegen::{Target, compile_for},
+};
 use minijinja::Error;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -24,6 +27,24 @@ pub fn compile_catalog<'a>(
     sources: impl IntoIterator<Item = &'a str>,
     options: Options,
 ) -> Result<Catalog, Error> {
+    catalog(sources, options, Target::Standalone)
+}
+
+/// Build an exact-match catalog for a host that supplies its own fallback.
+/// Compile and validate each source as usual, emitting only the template
+/// table and lookup function, without a registry or reflection metadata.
+pub fn compile_host_catalog<'a>(
+    sources: impl IntoIterator<Item = &'a str>,
+    options: Options,
+) -> Result<Catalog, Error> {
+    catalog(sources, options, Target::Host)
+}
+
+fn catalog<'a>(
+    sources: impl IntoIterator<Item = &'a str>,
+    options: Options,
+    target: Target,
+) -> Result<Catalog, Error> {
     let mut groups = BTreeMap::<usize, BTreeSet<&str>>::new();
     for source in sources {
         groups.entry(source.len()).or_default().insert(source);
@@ -36,13 +57,32 @@ pub fn compile_catalog<'a>(
     for (len, group) in groups {
         let start = count;
         for source in group {
-            let item = compile(source, options)?;
+            let item = compile_for(source, options, target)?;
             writeln!(rust, "mod template_{count} {{\n{}}}", item.rust).unwrap();
             writeln!(entries, "template_{count}::template(),").unwrap();
             count += 1;
         }
         writeln!(arms, "{len} => &templates()[{start}..{count}],").unwrap();
     }
+
+    let loader = match target {
+        Target::Host => "",
+        Target::Standalone => {
+            r#"/// Resolve a trusted source at startup. No reference pass on native hits.
+#[allow(dead_code)]
+pub fn load_trusted(source: &str, options: ::minijinja_aot::Options)
+    -> ::std::result::Result<::minijinja_aot::Loaded, ::minijinja_aot::minijinja::Error>
+{
+    let mut registry = ::minijinja_aot::Registry::default();
+    if let Some(t) = lookup(source, options) {
+        registry.register(t)?;
+    }
+    registry.load_trusted(source, options)
+}
+
+"#
+        }
+    };
 
     writeln!(
         rust,
@@ -54,19 +94,7 @@ pub fn templates() -> &'static [&'static ::minijinja_aot::Template] {{
     &TABLE[..]
 }}
 
-/// Resolve a trusted source at startup. No reference pass on native hits.
-#[allow(dead_code)]
-pub fn load_trusted(source: &str, options: ::minijinja_aot::Options)
-    -> ::std::result::Result<::minijinja_aot::Loaded, ::minijinja_aot::minijinja::Error>
-{{
-    let mut registry = ::minijinja_aot::Registry::default();
-    if let Some(t) = lookup(source, options) {{
-        registry.register(t)?;
-    }}
-    registry.load_trusted(source, options)
-}}
-
-#[allow(dead_code)]
+{loader}#[allow(dead_code)]
 pub fn lookup(source: &str, options: ::minijinja_aot::Options)
     -> Option<&'static ::minijinja_aot::Template>
 {{"#
@@ -95,6 +123,25 @@ pub fn lookup(source: &str, options: ::minijinja_aot::Options)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_catalog_validates_templates_and_omits_standalone_support() {
+        let opts = Options::default();
+        let sources = ["{{ x }}", "{{ x }}"];
+        let host = compile_host_catalog(sources, opts).unwrap();
+        let full = compile_catalog(sources, opts).unwrap();
+        assert_eq!(host.unique_templates, 1);
+        assert!(host.rust.contains("Template::new("));
+        for symbol in [
+            "::Registry",
+            "pub fn load_trusted",
+            "Template::new_reflected(",
+        ] {
+            assert!(!host.rust.contains(symbol));
+            assert!(full.rust.contains(symbol));
+        }
+        assert!(compile_host_catalog(["ok", "{% if broken %}"], opts).is_err());
+    }
 
     #[test]
     fn exact_sources_deduplicate_in_stable_order() {

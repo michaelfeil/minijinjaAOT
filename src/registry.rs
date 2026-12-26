@@ -1,9 +1,8 @@
 //! Route exact, application-approved templates to static code. Dynamic source
 //! never starts a compiler, reads an include from disk or loads a shared library.
-use crate::{
-    Backend, Environment, Error, Json, Options, Reflection, Rendered, Serde, Template, reflect,
-};
+use crate::{Backend, Error, Json, Options, Reflection, Rendered, Template, reflect};
 use minijinja::ErrorKind;
+use minijinja::{Environment, value::Serde};
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 
@@ -218,7 +217,7 @@ impl Loaded {
     pub fn reflection(&self) -> &Reflection {
         match &self.engine {
             Engine::Direct(t) | Engine::Checked(t) => {
-                t.reflection.get().expect("loaded reflection")
+                t.standalone.reflection.get().expect("loaded reflection")
             }
             Engine::Dynamic(entry) => &entry.root,
         }

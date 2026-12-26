@@ -12,6 +12,8 @@ fn main() {
     )
     .unwrap();
     fs::write(out.join("catalog.rs"), sample.rust).unwrap();
+    let host = minijinja_aot::compile_host_catalog(["{{ x }}"], Options::default()).unwrap();
+    fs::write(out.join("host.rs"), host.rust).unwrap();
     let empty = minijinja_aot::compile_catalog([], Options::default()).unwrap();
     fs::write(out.join("empty.rs"), empty.rust).unwrap();
     for name in [

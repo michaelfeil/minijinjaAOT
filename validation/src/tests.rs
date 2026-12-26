@@ -539,8 +539,20 @@ fn macro_assignment_target_does_not_create_a_capture() {
 mod catalog {
     include!(concat!(env!("OUT_DIR"), "/catalog.rs"));
 }
+mod host_catalog {
+    include!(concat!(env!("OUT_DIR"), "/host.rs"));
+}
 mod empty_catalog {
     include!(concat!(env!("OUT_DIR"), "/empty.rs"));
+}
+
+#[test]
+fn host_catalog_matches_exact_sources_and_leaves_misses_to_the_host() {
+    let opts = minijinja_aot::Options::default();
+    let t = host_catalog::lookup("{{ x }}", opts).unwrap();
+    assert_eq!(native(t, json!({"x": "東京"})), "東京");
+    assert!(host_catalog::lookup("{{ y }}", opts).is_none());
+    assert!(host_catalog::lookup("{{x}}", opts).is_none());
 }
 
 #[test]

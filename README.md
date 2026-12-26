@@ -59,7 +59,7 @@ The generated module deduplicates identical sources, selects a small bucket by b
 
 ### Use the application's own fallback
 
-Keep the existing host renderer and its preparation and validation logic. Use the original source for lookup, then configure the matched entry once. Only enable direct dispatch for trusted environments whose helpers, rewrites and input representation you have tested.
+Use `compile_host_catalog(sources, options)` in the build script if the application has its own MiniJinja renderer. It validates the same templates and produces `catalog::lookup` and `catalog::templates`. It omits the registry loader and embedded reflection metadata. The standalone library can still compute reflection on demand. Use the original source for lookup, then configure the matched entry once. Only enable direct dispatch for trusted environments whose helpers, rewrites and input representation you have tested.
 
 ```rust
 use minijinja_aot::render_or_else;
